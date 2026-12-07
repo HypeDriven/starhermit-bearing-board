@@ -1,0 +1,17 @@
+# viewport 1220x900@1
+until 350 Play now
+frames 20
+click =Tactical quizzes
+until 100 =Save a point
+click =Save a point
+until 100 The rival offers ×2
+save quiz-prompt
+click =Accept
+until 100 Consider the cost of accepting.
+save quiz-wrong
+click =Decline
+until 100 Declining costs one point.
+save quiz-correct
+click =Back
+until 100 ✓ Save a point
+save quiz-complete

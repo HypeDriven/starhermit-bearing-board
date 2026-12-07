@@ -1,48 +1,50 @@
-// Localization: assets/strings.json (the nine StarHermit locales) on the
-// engine's string tables, in the interface language the runtime reports
-// (Options › Language, else the device's); account lines are the engine's
-// `starhermit.*`. The UI is immediate mode, so a change shows next frame.
-import {files, preferences, strings} from "starhermit:engine";
+// The package keeps one game table and one common table per locale. Read the
+// active fallback chain and load other bodies only when the language changes.
+import { files, onPreferencesChange, preferences, strings } from "starhermit:engine";
+import * as ui from "starhermit:ui";
 
-// Locale tables are split per language. Only the player's fallback chain is
-// parsed and kept (en-US first, so it remains the default). Other locales stay
-// in the package until the language changes.
-const __stringLocales = new Set<string>();
-let __stringsBusy = false;
-let __stringsWatching = false;
-function loadGameStrings(dir: string): void {
-  if (__stringsBusy) return;
-  __stringsBusy = true;
+const loadedLocales = new Set<string>();
+let loadingStrings = false;
+const localePaths = (locale: string): string[] => [
+  `assets/l10n/common/${locale}.json`,
+  `assets/l10n/strings/${locale}.json`,
+];
+
+export function loadLocaleStrings(tag: string): void {
+  if (loadingStrings) return;
+  loadingStrings = true;
   try {
-    let tag = "en";
-    try {
-      const language = preferences().language;
-      if (language) tag = language;
-    } catch { /* preferences are not ready while the module is still loading */ }
-    const want = stringLocalesFor(tag);
-    const ordered = [...want.filter((locale) => locale === "en-US"), ...want.filter((locale) => locale !== "en-US")];
-    const batch: { [locale: string]: unknown } = {};
-    for (const locale of ordered) {
-      if (__stringLocales.has(locale)) continue;
-      const path = `${dir}/${locale}.json`;
-      if (!files.exists(path)) continue;
-      const table = files.readJson(path);
-      if (!table || typeof table !== "object" || Array.isArray(table)) continue;
-      batch[locale] = table;
+    const batch: Record<string, unknown> = {};
+    // English stays the default even when another table is loaded first by a
+    // settings callback.
+    for (const locale of new Set(["en-US", ...stringLocalesFor(tag)])) {
+      if (loadedLocales.has(locale)) continue;
+      const messages: Record<string, unknown> = {};
+      let found = false;
+      for (const path of localePaths(locale)) {
+        if (!files.exists(path)) continue;
+        const table = files.readJson(path);
+        if (!table || typeof table !== "object" || Array.isArray(table)) continue;
+        Object.assign(messages, table);
+        found = true;
+      }
+      if (found) batch[locale] = messages;
     }
-    const added = Object.keys(batch);
-    if (added.length) {
-      strings.load(batch);
-      for (const locale of added) __stringLocales.add(locale);
+    if (Object.keys(batch).length) {
+      for (const locale of strings.load(batch)) loadedLocales.add(locale);
     }
   } finally {
-    __stringsBusy = false;
-  }
-  if (!__stringsWatching) {
-    __stringsWatching = true;
-    strings.onChange(() => loadGameStrings(dir));
+    loadingStrings = false;
   }
 }
+
+export async function prepareLocaleStrings(tag: string): Promise<void> {
+  const paths = stringLocalesFor(tag).filter((locale) => !loadedLocales.has(locale))
+    .flatMap(localePaths).filter((path) => files.exists(path));
+  if (paths.length) await files.fetch(paths);
+  loadLocaleStrings(tag);
+}
+
 function stringLocalesFor(tag: string): string[] {
   const out: string[] = [];
   const add = (locale: string): void => { if (locale && !out.includes(locale)) out.push(locale); };
@@ -77,12 +79,17 @@ function stringLocalesFor(tag: string): string[] {
   add("en-US");
   return out;
 }
-import * as ui from "starhermit:ui";
-
-loadGameStrings("assets/l10n/strings");
+// preferences() may still be starting when an entry imports this module.
+let initialLanguage = "en-US";
+try { initialLanguage = preferences().language || initialLanguage; } catch { /* use English until preferences arrive */ }
+loadLocaleStrings(initialLanguage);
 strings.defaultLocale = "en-US";
 ui.setLanguage(strings.locale);
-strings.onChange((locale) => ui.setLanguage(locale));
+onPreferencesChange((value) => { loadLocaleStrings(value.language); });
+strings.onChange(() => {
+  loadLocaleStrings(strings.language);
+  ui.setLanguage(strings.locale);
+});
 
 export function currentLocale(): string { return strings.locale; }
 export type Vars = Record<string, string | number> | null | undefined;

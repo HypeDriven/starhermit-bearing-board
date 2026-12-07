@@ -10,6 +10,9 @@ export type Def = ReturnType<typeof Content.makeDef> & {
   options?: Record<string, unknown>;
   par?: { turns?: number; timeSec?: number };
   chapter?: number;
+  variant?: string;
+  table?: { target: number; speed: string };
+  hotseat?: boolean;
 };
 
 export const achLabel = (def: { key: string; label: string }): string => t(`ach.${def.key}`, null, def.label);
@@ -17,6 +20,7 @@ export const achDesc = (def: { key: string; desc: string }): string => t(`ach.${
 export const aiLabel = (key: string): string => t(`ai.${key}`, null, key);
 export const aiWord = (key: string): string => t(`ai.${key}.w`, null, key);
 export const rulesetLabel = (key: string): string => t(`rs.${key}`, null, (Rules.RULESETS as Record<string, { label: string }>)[key]?.label ?? key);
+export const variantName = (key: string): string => (Rules.VARIANTS as Record<string, { label: string }>)[key]?.label ?? rulesetLabel(key);
 export const themeLabel = (th: { key: string; label: string }): string => t(`theme.${th.key}`, null, th.label);
 
 export function defName(def: Def | null | undefined): string {
@@ -25,9 +29,11 @@ export function defName(def: Def | null | undefined): string {
   if (def.kind === "learn") return t(`l.${def.id}`, null, def.name);
   if (def.kind === "challenge") return t(`c.${def.id}`, null, def.name);
   if (def.kind === "daily") return t("daily.name", { date: String(def.id).replace(/^daily-/, "") }, def.name);
+  if (def.kind === "online") return t("online.table", { ruleset: variantName(def.variant ?? def.ruleset) });
   if (def.kind === "practice") {
+    if (def.hotseat) return t("table.hotseat", { ruleset: variantName(def.variant ?? def.ruleset) });
     const d = def.ai?.difficulty || "steady";
-    return t("prac.name", { ruleset: rulesetLabel(def.ruleset), difficulty: aiLabel(d), dw: aiWord(d) }, def.name);
+    return t("prac.name", { ruleset: variantName(def.variant ?? def.ruleset), difficulty: aiLabel(d), dw: aiWord(d) }, def.name);
   }
   return def.name;
 }
@@ -36,7 +42,7 @@ export function defBlurb(def: Def | null | undefined): string {
   if (def.kind === "journey") return t(`jb.${def.id}`, null, def.blurb);
   if (def.kind === "learn") return t(`lb.${def.id}`, null, def.blurb);
   if (def.kind === "challenge") return t(`cb.${def.id}`, null, def.blurb);
-  if (def.kind === "practice") return t("prac.blurb", null, def.blurb);
+  if (def.kind === "practice") return def.table?.speed && def.table.speed !== "open" ? t("prac.timed") : t("prac.blurb", null, def.blurb);
   if (def.kind === "daily") {
     const d = aiWord(def.ai?.difficulty || "steady");
     return def.ruleset === "circuit" ? t("daily.circuit", { n: def.players, d }, def.blurb) : t("daily.duel", { d }, def.blurb);

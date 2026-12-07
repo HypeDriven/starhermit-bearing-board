@@ -3,7 +3,7 @@
 // Every definition carries identifier, version, seed, initial state, goals,
 // allowed mechanics, par values, tutorial flags, and presentation theme.
 
-import { hashSeed, createRng, validateConfig, RULESETS } from './rules.js';
+import { hashSeed, createRng, validateConfig, RULESETS, VARIANTS } from './rules.js';
 
 export const CONTENT_VERSION = 1;
 
@@ -281,17 +281,20 @@ export function todayUTC(now = new Date()) {
 // Practice — selectable difficulty, restart, undo, unranked
 // ---------------------------------------------------------------------------
 
-export function practiceDef(difficulty = 'steady', ruleset = 'duel', seed = null, players = 2) {
+/** @param {number | null} seed @param {string | null} variant */
+export function practiceDef(difficulty = 'steady', ruleset = 'duel', seed = null, players = 2, variant = null) {
   const s = seed ?? hashSeed(`practice:${Date.now()}:${Math.random()}`);
+  const choice = variant ? VARIANTS[variant] : null;
   return makeDef({
     id: `practice-${s.toString(36)}`,
     kind: 'practice',
-    name: `Practice — ${RULESETS[ruleset].label} vs ${difficulty}`,
+    name: `Practice — ${choice?.label ?? RULESETS[ruleset].label} vs ${difficulty}`,
     blurb: 'Unranked. Undo and hints are allowed; restart any time.',
     ruleset,
-    players: ruleset === 'circuit' ? players : 2,
+    players: ruleset === 'circuit' && !choice ? players : 2,
     seed: s >>> 0,
-    options: { cube: ruleset === 'duel' },
+    ...(choice ? { variant } : {}),
+    options: { cube: choice?.cube ?? ruleset === 'duel' },
     ai: { difficulty },
     mechanics: { undo: true, hint: true },
     par: { turns: 85, timeSec: 720 },

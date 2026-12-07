@@ -1,0 +1,10 @@
+until 1200 =Ranked queue seated both players
+until 1200 =Ranked match completed with Elo 1516
+until 1200 =Private invite opened a five-point table with a three-day turn
+until 1800 =Correspondence survived reconnect and handed off the deadline
+until 1200 =Sit-and-go started when full
+until 1200 =Scheduled event waited with two occupied seats
+until 1200 =Scheduled event started when due
+until 120 =Two-player platform checks complete
+save alpha-complete
+frames 90

@@ -396,6 +396,8 @@ function buildMaterials(): void {
       ? new MeshPhysicalMaterial({ color, roughness: 0.4, metalness: 0, clearcoat: 0.6, clearcoatRoughness: 0.22, envMapIntensity: i === 0 ? 0.25 : 0.4 })
       : new MeshStandardMaterial({ color, roughness: detailed ? 0.36 : 0.32, metalness: i === 0 ? 0.05 : 0.12, envMapIntensity: i === 0 ? 0.25 : 0.4 })));
   ringMat = new MeshStandardMaterial({ color: theme.accent, roughness: detailed ? 0.3 : 0.35, metalness: 0.8, envMapIntensity: 0.6 });
+  playerMats.forEach((material) => { material.receiveDecals = false; });
+  ringMat.receiveDecals = false;
   markerGeo?.dispose();
   markerGeo = makeMarkerGeometry(detailed, B.segments);
   mergedGeos.forEach((g) => g.dispose());
@@ -569,6 +571,14 @@ function buildBoard(): void {
     tray.position.set(pos.x, 0.0, pos.z);
     boardGroup.add(tray);
   }
+
+  // The board highlights are meshes. Skipping projected decals lets the
+  // engine's window pass reuse its main depth buffer where the effects allow.
+  boardGroup.traverse((object) => {
+    if (!(object instanceof Mesh)) return;
+    const materials = Array.isArray(object.material) ? object.material : [object.material];
+    for (const material of materials) material.receiveDecals = false;
+  });
 }
 
 function rebuildBoard(): void {
@@ -825,6 +835,8 @@ export function applyLook(next: Look): void {
   keyLight.castShadow = shadows;
   // Since minor 23 the engine keeps the game's mapSize whatever the level, so the level's size is set here.
   if (shadows) keyLight.shadow.mapSize = next.shadows;
+  // Engine 1.58: contact-hardening PCSS shadows on High/Ultra so checker bases stay sharp on the leather while taller rims and lifted pieces soften naturally.
+  keyLight.shadow.penumbra = shadows && next.budget.softShadows ? { angle: 1.5, maxRadius: 0.35 } : null;
   rebuildBoard();
   // The lantern pool is part of the detailed look; Low skips the extra light entirely.
   lantern.visible = next.detailed;
@@ -936,6 +948,17 @@ export function pick(x: number, y: number): Pick {
     test({ kind: "off" }, [pos.x - 0.475, -0.2, pos.z - 0.7], [pos.x + 0.475, 1.2, pos.z + 0.7]);
   }
   return best;
+}
+
+const targetProjection = new Vector3();
+/** A pointer target centered on the same board area used by pick(). */
+export function targetRect(x: number, z: number, width: number, height: number, scale: number) {
+  const p = targetProjection.set(x, 0, z).project(camera);
+  const cx = (p.x + 1) * width / 2;
+  const cy = (1 - p.y) * height / 2;
+  if (!(p.z > -1 && p.z < 1 && cx > 0 && cx < width && cy > 0 && cy < height)) return null;
+  const radius = 6 * scale;
+  return { x: cx - radius, y: cy - radius, width: radius * 2, height: radius * 2 };
 }
 
 // --- per frame --------------------------------------------------------------------------------------

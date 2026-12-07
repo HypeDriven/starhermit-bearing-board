@@ -3,9 +3,11 @@ import { files, frame, openMenu, preferences, strings } from "starhermit:engine"
 import { onAction } from "starhermit:input";
 import { settings } from "starhermit:storage";
 import * as ui from "starhermit:ui";
+import { loadLocaleStrings, prepareLocaleStrings } from "../i18n.ts";
 import { applyLocaleDirection, fontForLocale, localeFontPending, localeFontReady, prepareLocaleFont } from "./font.ts";
 
 const names = files.readJson("assets/localization/locales.json") as unknown as Record<string, string>;
+const locales = Object.keys(names);
 // Language, Automatic, More settings, Close. This menu owns its labels, so symbolic
 // game message keys and English-text game keys work identically.
 type MenuLabels = readonly [string, string, string, string];
@@ -36,6 +38,7 @@ let choice = "auto";
 let visible = false;
 let installed = false;
 let floatingButton = false;
+let choiceRequest = 0;
 const text = (): MenuLabels => {
   const keys = ["localization.language", "localization.auto", "localization.more", "localization.close"] as const;
   if (keys.every((key) => strings.has(key))) return [strings.t(keys[0]), strings.t(keys[1]), strings.t(keys[2]), strings.t(keys[3])];
@@ -46,13 +49,23 @@ function readChoice(): void {
   const value = settings.get("ui.language");
   const saved = typeof value === "string" ? value :
     value && typeof value === "object" && !Array.isArray(value) ? value.choice : null;
-  choice = typeof saved === "string" && (saved === "auto" || strings.locales.includes(saved)) ? saved : "auto";
+  choice = typeof saved === "string" && locales.includes(saved) ? saved : "auto";
+  loadLocaleStrings(choice === "auto" ? preferences().language : choice);
   strings.setLanguage(choice === "auto" ? null : choice);
 }
 
 async function choose(locale: string): Promise<void> {
-  const resolved = locale === "auto" ? strings.bestLocale(preferences().language, strings.locales) || "en-US" : locale;
-  if (!await prepareLocaleFont(resolved)) return;
+  const request = ++choiceRequest;
+  const systemLocale = preferences().language;
+  const language = locale === "auto" ? systemLocale : locale;
+  const resolved = strings.bestLocale(language, locales) || "en-US";
+  try {
+    const [fontReady] = await Promise.all([prepareLocaleFont(resolved), prepareLocaleStrings(language)]);
+    if (!fontReady || request !== choiceRequest) return;
+  } catch (error) {
+    console.error("Language files could not be loaded", error);
+    return;
+  }
   choice = locale;
   strings.setLanguage(locale === "auto" ? null : locale);
   settings.set("ui.language", { choice: locale });
@@ -96,8 +109,7 @@ function drawLanguageMenu(): void {
       });
     }
     if (!visible) return;
-    const available = strings.locales.filter((locale) => !!names[locale]);
-    for (const locale of available) void prepareLocaleFont(locale);
+    for (const locale of locales) void prepareLocaleFont(locale);
     const width = Math.max(120, Math.min(420, f.width / scale - 64));
     const height = Math.max(80, Math.min(380, f.height / scale - 220));
     let close = false;
@@ -105,7 +117,7 @@ function drawLanguageMenu(): void {
       ui.column("game-language-content", () => {
         if (ui.id("game-language-auto").button(text()[1], { selected: choice === "auto" })) void choose("auto");
         ui.scrollArea("game-language-list", { width, height }, () => {
-          for (const locale of available) {
+          for (const locale of locales) {
             const label = localeFontReady(locale) ? names[locale] || locale : locale;
             if (ui.id("game-language-" + locale).button(label, {
               selected: choice === locale, font: fontForLocale(locale)

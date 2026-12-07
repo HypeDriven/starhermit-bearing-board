@@ -9,6 +9,7 @@ export const DEFAULT_SETTINGS = {
   leftHanded: false,
   haptics: true,
   toggleSelect: true, // tap-tap selection (else a failed press-and-hold drop clears it)
+  showPips: true,
   timingAssist: 1, // 1 | 1.5 | 2 for timed goals
   profileName: '', // '' = the localized default guest name
 };
@@ -19,7 +20,7 @@ const THEMES = ['caravan', 'lagoon', 'ember', 'verdant', 'midnight'];
 export function cleanSetting(key, v) {
   switch (key) {
     case 'theme': return typeof v === 'string' && THEMES.includes(v) ? v : undefined;
-    case 'leftHanded': case 'haptics': case 'toggleSelect': return typeof v === 'boolean' ? v : undefined;
+    case 'leftHanded': case 'haptics': case 'toggleSelect': case 'showPips': return typeof v === 'boolean' ? v : undefined;
     case 'timingAssist': return v === 1 || v === 1.5 || v === 2 ? v : undefined;
     case 'profileName': return typeof v === 'string' ? v.trim().slice(0, 24) : undefined;
     default: return undefined;

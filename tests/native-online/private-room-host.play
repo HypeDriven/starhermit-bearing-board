@@ -1,0 +1,35 @@
+# Real candidate UI on the first signed-in client of a fresh loopback platform.
+# viewport 1030x830
+until 600 =Play now
+click =Online
+until 450 =Find a ranked match
+click =Private room
+until 450 =Create room
+click =Live
+click =3 days
+click =Target score: 3
+click =Target score: 5
+click =Create room
+until 600 =Code L00001
+save correspondence-room-created
+until 1500 Game 1 · First to 5 · 0–0
+until 150 Due
+save correspondence-host-opening
+frames 60
+repeat 3200 until to move
+  click 33.6% 95%
+  frames 18
+end
+save correspondence-host-rolled
+key Escape 1
+until 150 =Online lobby
+click =Online lobby
+until 450 =Private room
+click =Private room
+until 450 =Open match
+click =Open match
+until 450 Game 1 · First to 5 · 0–0
+until 150 Due
+expect to move
+save correspondence-host-reopened
+frames 360

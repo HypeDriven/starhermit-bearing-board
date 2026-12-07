@@ -1,0 +1,10 @@
+# A signed-out player can discover online play and return to the local menu.
+# viewport 960x720
+until 450 Bearing Board
+frames 20
+click =Online
+until 150 Sign in to play online.
+expect Sign in
+save online-sign-in
+click =Menu
+until 150 Play now

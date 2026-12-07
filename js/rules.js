@@ -41,6 +41,20 @@ export const RULESETS = {
   },
 };
 
+// Nardi and Narde name the same long game. Tavla and Takhte share the
+// traditional cubeless, opposing-track rules under their local names.
+export const VARIANTS = {
+  nackgammon: { label: 'Nackgammon', ruleset: 'duel', markers: 15, cube: true, opening: [[23, 2], [22, 2], [12, 4], [7, 3], [5, 4]] },
+  hypergammon: { label: 'Hypergammon', ruleset: 'duel', markers: 3, cube: true, opening: [[23, 1], [22, 1], [21, 1]] },
+  tavla: { label: 'Tavla', ruleset: 'duel', markers: 15, cube: false, traditional: true },
+  takhte: { label: 'Takhte', ruleset: 'duel', markers: 15, cube: false, traditional: true },
+  narde: { label: 'Narde', ruleset: 'circuit', markers: 15, cube: false, long: true },
+  nardi: { label: 'Nardi', ruleset: 'circuit', markers: 15, cube: false, long: true },
+};
+
+const variantOf = (cfg) => Object.hasOwn(VARIANTS, cfg.variant) ? VARIANTS[cfg.variant] : null;
+export function markerCount(cfg) { return variantOf(cfg)?.markers ?? RULESETS[cfg.ruleset].markers; }
+
 // ---------------------------------------------------------------------------
 // Seeded random streams (rules / decoration / audiovisual stay separate)
 // ---------------------------------------------------------------------------
@@ -97,11 +111,18 @@ export function validateConfig(cfg) {
     errors.push(`${cfg.ruleset} supports ${rs.minPlayers}–${rs.maxPlayers} players, got ${players}`);
   if (!Number.isInteger(cfg.seed)) errors.push('integer seed required');
   const opts = cfg.options || {};
+  const variant = variantOf(cfg);
+  if (cfg.variant != null && !variant) errors.push('unknown variant');
+  if (variant && (variant.ruleset !== cfg.ruleset || players !== 2)) errors.push('variant needs its two-player ruleset');
+  if (variant && !variant.cube && opts.cube) errors.push('cube not allowed in this variant');
+  if (opts.openingSeat != null && (!Number.isInteger(opts.openingSeat) || opts.openingSeat < 0 || opts.openingSeat >= players)) errors.push('invalid opening seat');
+  if (opts.startingCube != null && (!opts.cube || ![1, 2, 4, 8, 16, 32, 64].includes(opts.startingCube.value) ||
+      ![-1, 0, 1].includes(opts.startingCube.owner) || (opts.startingCube.value === 1) !== (opts.startingCube.owner === -1))) errors.push('invalid carried cube');
   if (opts.cube && rs && !rs.cubeAllowed) errors.push('cube not allowed in this ruleset');
   if (opts.moveLimit != null && (!Number.isInteger(opts.moveLimit) || opts.moveLimit < 1))
     errors.push('moveLimit must be a positive integer');
   if (cfg.layout) {
-    const m = rs ? rs.markers : 15;
+    const m = rs ? markerCount(cfg) : 15;
     const counts = new Array(players).fill(0);
     for (const cell of cfg.layout.points || []) {
       if (!Number.isInteger(cell.point) || cell.point < 0 || cell.point >= POINTS)
@@ -136,7 +157,7 @@ export function validateConfig(cfg) {
 export function createGame(cfg) {
   const errors = validateConfig(cfg);
   if (errors.length) throw new RulesError('invalid config: ' + errors.join('; '));
-  const rs = RULESETS[cfg.ruleset];
+  const variant = variantOf(cfg);
   const players = cfg.players ?? 2;
   const points = [];
   for (let i = 0; i < POINTS; i++) points.push({ owner: -1, count: 0 });
@@ -150,18 +171,28 @@ export function createGame(cfg) {
     (cfg.layout.rail || []).forEach((c, i) => { rail[i] = c; });
     (cfg.layout.off || []).forEach((c, i) => { off[i] = c; });
   } else {
-    defaultLayout(cfg.ruleset, players, points);
+    defaultLayout(cfg, players, points);
   }
 
   const rng = createRng((cfg.seed ^ STREAM_RULES) >>> 0);
+  let active = cfg.options?.openingSeat ?? 0;
+  if (cfg.options?.openingSeat == null && (variant?.traditional || variant?.long)) {
+    let first, second;
+    do { first = rng.int(6); second = rng.int(6); } while (first === second);
+    active = first > second ? 0 : 1;
+  }
   return {
     version: RULES_VERSION,
     cfg: {
       id: cfg.id, version: cfg.version, kind: cfg.kind || 'practice',
       ruleset: cfg.ruleset, players, seed: cfg.seed >>> 0,
+      ...(variant ? { variant: cfg.variant } : {}),
       options: {
         cube: !!cfg.options?.cube,
         moveLimit: cfg.options?.moveLimit ?? 0,
+        ...(cfg.options?.clock ? { clock: true } : {}),
+        ...(cfg.options?.openingSeat != null ? { openingSeat: cfg.options.openingSeat } : {}),
+        ...(cfg.options?.startingCube ? { startingCube: { ...cfg.options.startingCube } } : {}),
       },
       goals: cfg.goals ? JSON.parse(JSON.stringify(cfg.goals)) : { win: true },
     },
@@ -170,14 +201,15 @@ export function createGame(cfg) {
     tick: 0,
     turnNum: 1,
     phase: 'roll',           // roll → move (→ move …) → roll … ; cube → accept/decline; over
-    active: 0,
+    active,
     alive: new Array(players).fill(true),
     dice: [],
     movesLeft: [],
     points,
     rail,
     off,
-    cube: { value: 1, owner: -1, pending: null },
+    cube: { value: cfg.options?.startingCube?.value ?? 1, owner: cfg.options?.startingCube?.owner ?? -1, pending: null },
+    ...(variant?.long || variant?.traditional ? { turnRules: { head: 0, protectedHits: [] } } : {}),
     winner: -1,
     result: null,
     stats: {
@@ -190,16 +222,18 @@ export function createGame(cfg) {
   };
 }
 
-function defaultLayout(ruleset, players, points) {
+function defaultLayout(cfg, players, points) {
+  const { ruleset } = cfg;
   if (ruleset === 'duel') {
-    // Mirrored travel layout; player 0 travels 23→0, player 1 travels 0→23.
-    const put = (point, owner, count) => { points[point] = { owner, count }; };
-    put(23, 0, 2); put(12, 0, 5); put(7, 0, 3); put(5, 0, 5);
-    put(0, 1, 2); put(11, 1, 5); put(16, 1, 3); put(18, 1, 5);
+    const opening = variantOf(cfg)?.opening ?? [[23, 2], [12, 5], [7, 3], [5, 5]];
+    for (const [point, count] of opening) {
+      points[point] = { owner: 0, count };
+      points[POINTS - 1 - point] = { owner: 1, count };
+    }
   } else {
     // Circuit: every player's stack waits at their own gate.
     for (let p = 0; p < players; p++) {
-      points[startPoint(ruleset, players, p)] = { owner: p, count: RULESETS.circuit.markers };
+      points[startPoint(ruleset, players, p)] = { owner: p, count: markerCount(cfg) };
     }
   }
 }
@@ -261,8 +295,14 @@ export function pipCount(state, p) {
 // A single-die move candidate: {from: 'rail'|point, to: point|'off', die, hit}
 function candidateMoves(state, p, die) {
   const { ruleset, players } = state.cfg;
+  const variant = variantOf(state.cfg);
   const out = [];
   const consider = (from, fromDist) => {
+    if (variant?.long && fromDist === 0) {
+      const openingDouble = state.turnNum <= players && state.dice[0] === state.dice[1] && [3, 4, 6].includes(state.dice[0]);
+      if (state.turnRules.head >= (openingDouble ? 2 : 1)) return;
+    }
+    if (variant?.traditional && state.turnRules.protectedHits.includes(from) && state.points[from].count === 1) return;
     const newDist = fromDist + die;
     if (newDist >= TRACK_LEN) {
       // Bearing off: exact, or over-sized only from the farthest marker.
@@ -277,15 +317,16 @@ function candidateMoves(state, p, die) {
         const cell = state.points[i];
         if (cell.owner !== p || i === from) continue;
         const d = distanceOf(ruleset, players, p, i);
-        if (d > fromDist && d < TRACK_LEN) { farther = true; break; }
+        if (variant ? d < fromDist : d > fromDist && d < TRACK_LEN) { farther = true; break; }
       }
       if (!farther) out.push({ from, to: 'off', die, hit: false });
       return;
     }
     const to = pointAtDistance(ruleset, players, p, newDist);
     const cell = state.points[to];
-    if (cell.owner === -1 || cell.owner === p) out.push({ from, to, die, hit: false });
-    else if (cell.count === 1) out.push({ from, to, die, hit: true });
+    if (cell.owner === -1 || cell.owner === p) {
+      if (!variant?.long || cell.owner === p || !trapsBehindPrime(state, p, from, to)) out.push({ from, to, die, hit: false });
+    } else if (cell.count === 1 && !variant?.long) out.push({ from, to, die, hit: true });
     // blocked otherwise
   };
 
@@ -301,11 +342,37 @@ function candidateMoves(state, p, die) {
   return out;
 }
 
+/** A new six-point block must leave at least one rival checker ahead. */
+function trapsBehindPrime(state, p, from, to) {
+  const rival = 1 - p;
+  if (state.off[rival]) return false;
+  const { ruleset, players } = state.cfg;
+  const blocks = (d) => {
+    const point = pointAtDistance(ruleset, players, rival, d);
+    const cell = state.points[point];
+    return point === to || cell.owner === p && (point !== from || cell.count > 1);
+  };
+  const at = distanceOf(ruleset, players, rival, to);
+  let end = at;
+  let start = at;
+  while (start > 0 && blocks(start - 1)) start--;
+  while (end < TRACK_LEN - 1 && blocks(end + 1)) end++;
+  if (end - start < 5) return false;
+  for (let d = start + 6; d < TRACK_LEN; d++) {
+    if (state.points[pointAtDistance(ruleset, players, rival, d)].owner === rival) return false;
+  }
+  return true;
+}
+
 const moveKey = (m) => `${m.from}>${m.to}:${m.die}`;
 
 // Apply a single-die move directly to a state (assumed legal). Used by the
 // search, by applyCommand after validation, and by tests.
-function applyMoveRaw(state, p, move, events) {
+export function applyMoveRaw(state, p, move, events) {
+  const variant = variantOf(state.cfg);
+  if (variant?.long && move.from === startPoint(state.cfg.ruleset, state.cfg.players, p)) state.turnRules.head++;
+  if (variant?.traditional && move.hit && distanceOf(state.cfg.ruleset, state.cfg.players, p, move.to) >= HOME_DIST)
+    state.turnRules.protectedHits.push(move.to);
   const cell = (i) => state.points[i];
   if (move.from === 'rail') state.rail[p] -= 1;
   else {
@@ -335,18 +402,24 @@ function applyMoveRaw(state, p, move, events) {
 // plus the set of first-move keys that achieve it. Memoized per call.
 function bestPlay(state, p, movesLeft) {
   const memo = new Map();
+  const variant = variantOf(state.cfg);
+  const preferBearoff = !!(variant?.traditional || variant?.long);
+  const stepValue = (move) => 8 + (preferBearoff && move.to === 'off' ? 1 : 0);
   const snap = () => ({
     points: state.points.map((c) => ({ owner: c.owner, count: c.count })),
     rail: state.rail.slice(), off: state.off.slice(),
     hits: state.stats.hits.slice(), borneOff: state.stats.borneOff.slice(),
+    turnRules: state.turnRules && { head: state.turnRules.head, protectedHits: state.turnRules.protectedHits.slice() },
   });
   const restore = (s) => {
     state.points = s.points; state.rail = s.rail; state.off = s.off;
     state.stats.hits = s.hits; state.stats.borneOff = s.borneOff;
+    if (s.turnRules) state.turnRules = s.turnRules;
   };
   const key = (left) =>
     state.points.map((c) => (c.owner * 16 + c.count + 32).toString(36)).join('') +
-    '|' + state.rail.join(',') + '|' + state.off.join(',') + '|' + left.slice().sort((a, b) => a - b).join(',');
+    '|' + state.rail.join(',') + '|' + state.off.join(',') + '|' + left.slice().sort((a, b) => a - b).join(',') +
+    (state.turnRules ? '|' + state.turnRules.head + ':' + state.turnRules.protectedHits.join(',') : '');
 
   const dfs = (left) => {
     if (!left.length) return 0;
@@ -364,7 +437,7 @@ function bestPlay(state, p, movesLeft) {
         applyMoveRaw(state, p, m, null);
         const rest = left.slice();
         rest.splice(rest.indexOf(die), 1);
-        const val = 1 + dfs(rest);
+        const val = stepValue(m) + dfs(rest);
         restore(s);
         if (val > best) best = val;
       }
@@ -373,8 +446,10 @@ function bestPlay(state, p, movesLeft) {
     return best;
   };
 
-  const maxTotal = dfs(movesLeft.slice());
+  const maxValue = dfs(movesLeft.slice());
+  const maxTotal = Math.floor(maxValue / 8);
   const firsts = new Map(); // moveKey -> move
+  let bestValue = -1;
   if (maxTotal > 0) {
     const seen = new Set();
     for (const die of movesLeft) {
@@ -385,9 +460,13 @@ function bestPlay(state, p, movesLeft) {
         applyMoveRaw(state, p, m, null);
         const rest = movesLeft.slice();
         rest.splice(rest.indexOf(die), 1);
-        const val = 1 + dfs(rest);
+        const val = stepValue(m) + dfs(rest);
         restore(s);
-        if (val === maxTotal) firsts.set(moveKey(m), m);
+        // Keep both dice in contention for the higher-die rule, which takes
+        // precedence when a mixed opening roll has only one playable die.
+        const score = maxTotal === 1 && movesLeft.length === 2 && movesLeft[0] !== movesLeft[1] ? Math.floor(val / 8) : val;
+        if (score > bestValue) { firsts.clear(); bestValue = score; }
+        if (score === bestValue) firsts.set(moveKey(m), m);
       }
     }
   }
@@ -409,6 +488,10 @@ export function legalMoves(state) {
     const hi = Math.max(state.dice[0], state.dice[1]);
     const filtered = moves.filter((m) => m.die === hi);
     if (filtered.length) return filtered;
+  }
+  if (moves.length && maxTotal === 1 && (variantOf(state.cfg)?.traditional || variantOf(state.cfg)?.long)) {
+    const off = moves.filter((m) => m.to === 'off');
+    if (off.length) return off;
   }
   return moves;
 }
@@ -495,6 +578,7 @@ function endTurn(state, events) {
   state.active = next;
   state.dice = [];
   state.movesLeft = [];
+  if (state.turnRules) state.turnRules = { head: 0, protectedHits: [] };
   state.phase = 'roll';
   state.turnNum += 1;
   events.push({ type: 'turn', player: next, turnNum: state.turnNum });
@@ -504,7 +588,7 @@ function endTurn(state, events) {
 }
 
 function checkWin(state, p, events) {
-  if (state.off[p] === RULESETS[state.cfg.ruleset].markers) {
+  if (state.off[p] === markerCount(state.cfg)) {
     finish(state, p, 'bearoff', events);
     return true;
   }
@@ -519,7 +603,10 @@ function gammonFactor(state, winner) {
     if (state.off[p] === 0) worst = p;
   }
   if (worst < 0) return { factor: 1, key: 'single', label: 'Straight win' };
-  if (ruleset === 'duel') {
+  const variant = variantOf(state.cfg);
+  if ((state.cfg.variant === 'hypergammon' || state.cfg.variant === 'nackgammon') && !state.cfg.options.startingCube && state.cube.value === 1)
+    return { factor: 1, key: 'single', label: 'Straight win' };
+  if (ruleset === 'duel' && !variant?.traditional) {
     // Backgammon: loser still has a marker on the rail or in winner's home.
     const inHome = state.points.some(
       (c, i) => c.owner === worst && distanceOf(ruleset, players, winner, i) >= HOME_DIST,
@@ -687,6 +774,14 @@ export function applyCommand(state, cmd) {
       return { state: next, ok: true, events };
     }
 
+    case 'flag': {
+      const deciding = next.phase === 'cube' ? cubeResponder(next) : p;
+      if (!next.cfg.options.clock || next.cfg.players !== 2 || cmd.player !== deciding) return fail(state, cmd, 'out of turn');
+      next.tick += 1;
+      finish(next, 1 - deciding, 'flag', events);
+      return { state: next, ok: true, events };
+    }
+
     default:
       return fail(state, cmd, `unknown command "${cmd.type}"`);
   }
@@ -732,6 +827,7 @@ function canonical(state) {
     rail: state.rail,
     off: state.off,
     cube: state.cube,
+    ...(state.turnRules ? { turnRules: state.turnRules } : {}),
     winner: state.winner,
     result: state.result,
   };

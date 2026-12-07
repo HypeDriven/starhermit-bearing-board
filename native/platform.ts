@@ -28,6 +28,8 @@ export type Progress = typeof DEFAULT_PROGRESS & {
   daily: { days: string[]; lastDay: string | null };
   achievements: Record<string, { at: string }>;
   stats: Record<string, number>;
+  reviews: Record<string, { at: number; seats: { decisions: number; blunders: number; rolls: number; doubles: number; diceLuck: number; performance: number | null }[]; points: number; winner: number }>;
+  quizzes: Record<string, boolean>;
 };
 
 const SCHEMA = 1;

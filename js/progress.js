@@ -14,6 +14,8 @@ export const DEFAULT_PROGRESS = {
   daily: { days: [], lastDay: null },
   achievements: {},     // key -> {at}
   stats: { games: 0, wins: 0, hits: 0, sweeps: 0 },
+  reviews: {},         // game id -> compact summary, union on cloud conflicts
+  quizzes: {},
 };
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
@@ -40,7 +42,15 @@ export function normalizeProgress(d) {
   out.daily = { days: Array.isArray(daily.days) ? daily.days.filter((x) => typeof x === 'string') : [], lastDay: typeof daily.lastDay === 'string' ? daily.lastDay : null };
   const stats = obj(d.stats);
   for (const k of Object.keys(stats)) out.stats[k] = Math.max(0, Number(stats[k]) || 0);
+  out.reviews = pruneReviews(obj(d.reviews));
+  out.quizzes = obj(d.quizzes);
   return out;
+}
+
+function pruneReviews(rows) {
+  const newest = Object.entries(rows).filter(([, row]) => row && Number.isFinite(row.at))
+    .sort(([ak, a], [bk, b]) => b.at - a.at || ak.localeCompare(bk)).slice(0, 200);
+  return Object.fromEntries(newest);
 }
 
 /** The browser build's cloud save (save.json text, { data, check }) as a
@@ -86,6 +96,9 @@ export function mergeProgress(remote, local) {
   for (const k of new Set([...Object.keys(a.stats), ...Object.keys(b.stats)])) {
     out.stats[k] = Math.max(Number(a.stats[k]) || 0, Number(b.stats[k]) || 0);
   }
+  out.reviews = pruneReviews({ ...a.reviews, ...b.reviews });
+  for (const id of new Set([...Object.keys(a.quizzes), ...Object.keys(b.quizzes)]))
+    if (a.quizzes[id] || b.quizzes[id]) out.quizzes[id] = true;
   return out;
 }
 

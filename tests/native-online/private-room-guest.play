@@ -1,0 +1,21 @@
+# Real candidate UI on the second signed-in client of a fresh loopback platform.
+# viewport 1030x830
+until 600 =Play now
+click =Online
+until 450 =Find a ranked match
+click =Private room
+until 450 =Join room
+click =Room code
+type L00001
+frames 210
+click =Join room
+until 1500 Game 1 · First to 5 · 0–0
+until 150 Due
+save correspondence-guest-opening
+frames 60
+repeat 3200 until to move
+  click 33.6% 95%
+  frames 18
+end
+save correspondence-guest-rolled
+frames 210

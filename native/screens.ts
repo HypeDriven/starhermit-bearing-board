@@ -37,15 +37,20 @@ import * as ui from "starhermit:ui";
 import * as Rules from "../js/rules.js";
 import * as Content from "../js/content.js";
 import * as AI from "../js/ai.js";
+import * as Match from "../js/match.js";
+import * as Tactics from "../js/tactics.js";
 import * as render from "./render.ts";
 import * as platform from "./platform.ts";
+import * as Online from "./online.ts";
+import { drawLobby } from "./online-screens.ts";
 import { plain, t } from "./i18n.ts";
-import { achDesc, achLabel, aiLabel, defBlurb, defName, fmtClock, rulesetLabel, starsText, themeLabel, type Def } from "./names.ts";
+import { achDesc, achLabel, aiLabel, defBlurb, defName, fmtClock, starsText, themeLabel, variantName, type Def } from "./names.ts";
 import {
-  answerCube, app, closeSubscreen, copyInvite, copyReplay, cubeOpen, finishLesson, go, hint, leaveTable, legalNow,
+  answerCube, app, closeSubscreen, copyInvite, copyReplay, cubeOpen, finishLesson, go, hint, leaveTable, legalNow, legalOrigins,
   masteryTitle, nextContent, offerStakes, openFromPause, openFromTitle, pass, pauseGame, playNow, profileName, restartTable,
   resetTutorials, resumeGame, resumeSnapshot, retry, roll, savedSnapshot, seatColor, seatName, setSetting, showTitle,
-  skipAnim, startDaily, startGame, starsFor, undoMove, wipeProgress,
+  answerQuiz, closeReview, continueMatch, openQuiz, openReview, recentReviews, skipAnim, startDaily, startGame, starsFor, undoMove, wipeProgress,
+  concedeOnline, openOnline,
 } from "./main.ts";
 
 /** Runs `fn` once this frame's UI is built (for actions that end the table being drawn). */
@@ -110,6 +115,8 @@ function closedCards(keep: string[]): void { for (const k of [...openedAt.keys()
 function drawScreensImmediate(): void {
   const L = layoutNow();
   if (app.phase === "game" && app.session) drawGame(L);
+  else if (app.phase === "review" && app.study) reviewScreen(L);
+  else if (app.phase === "quiz" && app.quiz) quizScreen(L);
   else {
     closedCards([]);
     const f = frame();
@@ -128,13 +135,23 @@ function objectiveText(): string {
   if (goals.maxTimeSec) bits.push(t("hud.goalTime", { t: fmtClock(s.thinkingNow()), n: Math.round(Number(goals.maxTimeSec) * app.settings.timingAssist / 60) }));
   const moveLimit = (def.options as { moveLimit?: number } | undefined)?.moveLimit;
   if (moveLimit) bits.push(t("hud.moveLimit", { n: moveLimit }));
+  if (s.series && !s.online) bits.push(matchLine(s.series));
   return t("hud.objective", { name: defName(def) }) + (bits.length ? " · " + bits.join(" · ") : "");
+}
+
+function matchLine(series: NonNullable<NonNullable<typeof app.session>["series"]>): string {
+  return t("table.matchLine", { game: series.game, target: series.target, first: series.scores[0]!, second: series.scores[1]! });
 }
 function turnText(): string {
   const s = app.session!, st = s.state;
   if (s.over) return t("turn.over");
   if (st.phase === "cube") return t("turn.answers", { who: seatName((st.cube.pending.by + 1) % st.cfg.players) });
   return st.phase === "roll" ? t("turn.roll", { who: seatName(st.active) }) : t("turn.move", { who: seatName(st.active) });
+}
+
+function cubeSummary(st: NonNullable<typeof app.session>["state"]): string {
+  const who = st.cube.owner === -1 ? t("table.cubeCentered") : seatName(st.cube.owner);
+  return t("table.cubeOwner", { n: st.cube.value, who });
 }
 
 function dice(small: boolean): void {
@@ -177,7 +194,8 @@ function hudTop(L: Layout): ui.Rect {
     return n * ((L.mode === "portrait" ? 30 : 36) + 6) + 10;
   })();
   const turn = turnText();
-  const turnW = ui.measureText(turn, { style: ["hud-chip", "turn"] }).width / L.sc + 4;
+  const naturalTurnW = ui.measureText(turn, { style: ["hud-chip", "turn"] }).width / L.sc + 4;
+  const turnW = app.session?.online ? Math.min(naturalTurnW, Math.max(60, width - diceW - pauseW - GAP * 3)) : naturalTurnW;
   const objText = objectiveText();
   const objNatural = ui.measureText(objText, { style: ["hud-chip", "objective"] }).width / L.sc + 4;
   const rest = turnW + diceW + pauseW + GAP * 3;
@@ -192,7 +210,9 @@ function hudTop(L: Layout): ui.Rect {
       }, { style: "hud-chip", width: objW });
     };
     const others = (): void => {
-      ui.column("turn", () => { ui.style(__l10nStyle("turn")).label(turn); }, { style: "hud-chip" });
+      if (turnW < naturalTurnW) {
+        ui.column("turn", () => { ui.style(__l10nStyle("turn")).paragraph(turn, turnW - 18); }, { style: "hud-chip", width: turnW });
+      } else ui.column("turn", () => { ui.style(__l10nStyle("turn")).label(turn); }, { style: "hud-chip" });
       dice(small);
       if (btn("II", "btn-pause", ["btn-icon"], { tooltip: t("hud.pause") })) pauseGame();
     };
@@ -201,6 +221,25 @@ function hudTop(L: Layout): ui.Rect {
       ui.row("hud-row", others, { spacing: GAP, align: "center", width, justify: "end" });
     } else {
       ui.row("hud-row", () => { objective(); ui.spacer(); others(); }, { spacing: GAP, align: "center", width });
+    }
+    const s = app.session!;
+    if (s.online && s.series) ui.style(__l10nStyle("tagline")).paragraph(matchLine(s.series), width);
+    const clocks = s.clockNow();
+    if (clocks || (small && (app.settings.showPips || s.state.cfg.options.cube))) {
+      const summaries = Array.from({ length: s.state.cfg.players }, (_, seat) => {
+        const pips = small && app.settings.showPips ? t("table.pips", { n: Rules.pipCount(s.state, seat) }) : "";
+        const time = clocks ? t("table.left", { time: fmtClock(clocks.remaining[seat]!) }) : "";
+        return pips || time ? [seatName(seat), pips, time].filter(Boolean).join(" ") : "";
+      }).filter(Boolean);
+      if (small && s.state.cfg.options.cube) summaries.push(cubeSummary(s.state));
+      if (clocks && clocks.delay > 0 && !s.over) summaries.push(t("table.delayLeft", { n: Math.ceil(clocks.delay / 1000) }));
+      ui.style(__l10nStyle("tagline")).paragraph(summaries.join(" · "), width);
+    }
+    if (s.online) {
+      const deadline = s.online.view.deadline;
+      const notice = !Online.link.connected ? t("online.reconnecting") : deadline
+        ? t("online.deadline", { time: Online.formatOnlineTime(deadline) }) : "";
+      if (notice) ui.style(__l10nStyle("tagline")).paragraph(notice, width);
     }
   }, { spacing: GAP, width });
 }
@@ -211,15 +250,17 @@ function railLeft(_L: Layout, x: number, y: number, w: number, h: number, side: 
   return ui.place("rail-left", { anchor: side === "start" ? "top-start" : "top-end", x, y }, () => {
     ui.style(__l10nStyle("rail-title")).label(t("rail.objective"));
     ui.style(__l10nStyle("rail-text")).paragraph(defBlurb(def) || defName(def), inner);
-    const badges: [string, boolean][] = [[rulesetLabel(st.cfg.ruleset), false], [t("badge.seats", { n: st.cfg.players }), false],
+    const badges: [string, boolean][] = [[variantName(st.cfg.variant ?? st.cfg.ruleset), false], [t("badge.seats", { n: st.cfg.players }), false],
       [def.ranked ? t("badge.ranked") : t("badge.unranked"), !!def.ranked]];
     if ((def.options as { cube?: boolean } | undefined)?.cube) badges.push([t("badge.stakes", { n: st.cube.value }), false]);
     flow("badges", badges.map(([text, on], i) => ({
       label: text,
       build: () => { ui.id(`badge-${i}`).style(__l10nStyle("badge"), __l10nStyle(on && "badge-on")).label(text); },
     })), inner, { justify: "start" });
+    if (st.cfg.options.cube && st.cube.owner >= 0) ui.style(__l10nStyle("pip")).paragraph(cubeSummary(st), inner);
     ui.style(__l10nStyle("rail-title")).label(t("rail.progress"));
-    ui.style(__l10nStyle("pip")).paragraph(t("progress.line", { turn: st.turnNum, hits: st.stats.hits[0], off: st.off[0], total: (Rules.RULESETS as Record<string, { markers: number }>)[st.cfg.ruleset]!.markers }), inner);
+    const me = s.online?.seat ?? 0;
+    ui.style(__l10nStyle("pip")).paragraph(t("progress.line", { turn: st.turnNum, hits: st.stats.hits[me], off: st.off[me], total: Rules.markerCount(st.cfg) }), inner);
   }, { style: "rail", width: w, height: h, spacing: 6 });
 }
 
@@ -228,8 +269,8 @@ function railRight(_L: Layout, x: number, y: number, w: number, h: number, side:
   const inner = w - 26;
   return ui.place("rail-right", { anchor: side === "end" ? "top-end" : "top-start", x, y }, () => {
     ui.style(__l10nStyle("rail-title")).label(t("rail.table"));
-    ui.style(__l10nStyle("rail-text")).paragraph(t("status.local"), inner);
-    ui.style(__l10nStyle("pip")).paragraph(t("status.seed", { seed: st.cfg.seed, v: Rules.RULES_VERSION }), inner);
+    ui.style(__l10nStyle("rail-text")).paragraph(t(s.online ? "online.title" : "status.local"), inner);
+    if (!s.online) ui.style(__l10nStyle("pip")).paragraph(t("status.seed", { seed: st.cfg.seed, v: Rules.RULES_VERSION }), inner);
     for (let p = 0; p < st.cfg.players; p++) {
       const active = p === st.active && !s.over;
       ui.column(`player-${p}`, () => {
@@ -245,7 +286,10 @@ function railRight(_L: Layout, x: number, y: number, w: number, h: number, side:
           });
           ui.label(seatName(p) + (st.alive[p] ? "" : t("player.out")), { weight: active ? "700" : "normal" });
         }, { spacing: 8, align: "center" });
-        ui.style(__l10nStyle("pip")).label(t("player.stats", { off: st.off[p], rail: st.rail[p], pips: Rules.pipCount(st, p) }));
+        const counts = { off: st.off[p], rail: st.rail[p] };
+        ui.style(__l10nStyle("pip")).label(app.settings.showPips
+          ? t("player.stats", { ...counts, pips: Rules.pipCount(st, p) })
+          : t("table.checkers", counts));
       }, { style: ["player-row", ...(active ? ["player-row-active"] : [])], width: inner, spacing: 2 });
     }
   }, { style: "rail", width: w, height: h, spacing: 6 });
@@ -258,8 +302,10 @@ function tray(L: Layout, anchor: ui.Anchor, x: number, y: number, maxW: number):
     { label: t("btn.roll"), id: "btn-roll", on: legal.roll, fn: roll, primary: true },
     { label: t("btn.double"), id: "btn-double", on: legal.double, fn: offerStakes },
     { label: t("btn.pass"), id: "btn-pass", on: legal.pass, fn: pass },
-    { label: t("btn.undo"), id: "btn-undo", on: legal.undo, fn: undoMove },
-    { label: t("btn.hint"), id: "btn-hint", on: legal.hint, fn: hint },
+    ...(s.online ? [] : [
+      { label: t("btn.undo"), id: "btn-undo", on: legal.undo, fn: undoMove },
+      { label: t("btn.hint"), id: "btn-hint", on: legal.hint, fn: hint },
+    ]),
     { label: t("btn.skip"), id: "btn-skip", on: !s.over, fn: skipAnim },
   ];
   const inner = maxW - 18;
@@ -274,8 +320,9 @@ function tray(L: Layout, anchor: ui.Anchor, x: number, y: number, maxW: number):
 
 function trayWidth(L: Layout, avail: number): number {
   if (L.mode === "portrait") return avail;
-  const labels = ["btn.roll", "btn.double", "btn.pass", "btn.undo", "btn.hint", "btn.skip"].map((k) => t(k));
-  const total = labels.reduce((a, l) => a + ui.measureText(l, { kind: "button", style: "btn" }).width / L.sc + 2, 0) + GAP * 5 + 18;
+  const keys = ["btn.roll", "btn.double", "btn.pass", ...(app.session?.online ? [] : ["btn.undo", "btn.hint"]), "btn.skip"];
+  const labels = keys.map((k) => t(k));
+  const total = labels.reduce((a, l) => a + ui.measureText(l, { kind: "button", style: "btn" }).width / L.sc + 2, 0) + GAP * (labels.length - 1) + 18;
   return Math.min(avail, 736, total);
 }
 
@@ -308,6 +355,7 @@ function drawGame(L: Layout): void {
   const lefty = app.settings.leftHanded;
   const top = hudTop(L);
   const topH = (top.y + top.height - sa.top) / sc + 8;
+  app.hudBottom = topH;
   let trayRect: ui.Rect, tutRect: ui.Rect | null = null;
   const rails: ui.Rect[] = [];
   if (L.mode === "short") {
@@ -343,13 +391,19 @@ function drawGame(L: Layout): void {
     }, pauseGame);
   }
   if (app.paused) {
-    card("pause", t("pause.title"), L, (inner) => {
+    card("pause", t(s.online ? "btn.menu" : "pause.title"), L, (inner) => {
       const b = (label: string, id: string, cls: string[], fn: () => void): void => { if (btn(label, id, cls, {}, inner)) fn(); };
       b(t("btn.resume"), "btn-resume", ["btn-primary"], resumeGame);
-      b(t("btn.restart"), "btn-restart", [], () => later(restartTable));
+      if (s.online) {
+        if (s.online.view.clock || s.online.view.deadline) ui.paragraph(t("online.clockRunning"), inner);
+        if (app.confirmConcede) {
+          ui.paragraph(t("online.concedePrompt"), inner);
+          b(t("online.concedeConfirm"), "btn-online-concede-confirm", ["btn-danger"], concedeOnline);
+        } else b(t("online.concede"), "btn-online-concede", [], () => { app.confirmConcede = true; });
+      } else b(t("btn.restart"), "btn-restart", [], () => later(restartTable));
       b(t("btn.settings"), "btn-pause-settings", [], () => openFromPause("settings"));
       b(t("btn.help"), "btn-pause-help", [], () => openFromPause("help"));
-      b(t("btn.leave"), "btn-leave", ["btn-danger"], () => later(leaveTable));
+      b(t(s.online ? "online.back" : "btn.leave"), "btn-leave", ["btn-danger"], () => later(leaveTable));
     }, () => { if (frame().frame !== app.pausedAt) resumeGame(); });
   }
   closedCards([...(cubeOpen() ? ["cube"] : []), ...(app.paused ? ["pause"] : [])]);
@@ -362,7 +416,19 @@ function drawGame(L: Layout): void {
   }
   if (x1 - x0 < W * 0.45) { x0 = 0; x1 = W; }
   if (y1 - y0 < 40 * sc) { y0 = 0; y1 = H; }
-  if (W > 2 && H > 2) render.frameBoard({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, W, H);
+  if (W <= 2 || H <= 2) return;
+  render.frameBoard({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, W, H);
+  if (app.paused || s.over || s.state.phase !== "move") return;
+  const selectable = new Set<number | "rail" | "off">(legalOrigins());
+  for (const move of app.selection?.moves ?? []) selectable.add(move.to);
+  for (const spot of selectable) {
+    const point = typeof spot === "number" ? render.pointPos(spot) : null;
+    const pos = point ?? (spot === "off" ? render.offPos(s.state.cfg.players, s.state.active, 0) : { x: 0, z: 0 });
+    const z = pos.z + (point ? (point.top ? 0.9 : -0.9) : 0);
+    const rect = render.targetRect(pos.x, z, W, H, sc);
+    const name = spot === "rail" ? t("sel.rail") : spot === "off" ? t("sel.bearOff") : t("place.point", { n: spot + 1 });
+    if (rect) ui.target(name, rect, { role: "button" });
+  }
 }
 
 // ------------------------------------------------------------------ full-window screens
@@ -403,8 +469,28 @@ function drawPage(L: Layout): void {
     case "results": return resultsScreen(L);
     case "settings": return settingsScreen(L);
     case "help": return helpScreen(L);
+    case "history": return historyScreen(L);
+    case "quizzes": return quizzesScreen(L);
+    case "online": return onlineScreen(L);
+    case "online-wait": return onlineWaitingScreen(L);
     default: break;
   }
+}
+
+function onlineScreen(L: Layout): void {
+  if (ui.back()) { showTitle(); return; }
+  page("online", L, (inner) => drawLobby(inner), (inner) => backRow(inner, t("btn.menu"), showTitle));
+}
+
+function onlineWaitingScreen(L: Layout): void {
+  if (ui.back()) { openOnline(); return; }
+  const view = Online.link.view;
+  page("online-wait", L, (inner) => {
+    ui.style(__l10nStyle("headline")).label(t("online.title"));
+    if (view?.options.event === "scheduled") {
+      ui.paragraph(t("online.startsAt", { time: Online.formatOnlineTime(view.options.startAt) }), inner);
+    } else ui.paragraph(t(view ? "online.waitSeats" : "online.connecting"), inner);
+  }, (inner) => backRow(inner, t("online.back"), openOnline));
 }
 
 function art(id: string, cls: string, w: number, h: number): void {
@@ -439,6 +525,9 @@ function titleScreen(L: Layout): void {
     items.push({ label: t("m.learn"), id: "m-learn", fn: () => go("learn") });
     items.push({ label: t("m.challenges"), id: "m-challenges", fn: () => go("challenges") });
     items.push({ label: t("m.practice"), id: "m-practice", fn: () => go("setup") });
+    items.push({ label: t("online.title"), id: "m-online", fn: openOnline });
+    items.push({ label: t("study.history"), id: "m-history", fn: () => go("history") });
+    items.push({ label: t("study.quizzes"), id: "m-quizzes", fn: () => go("quizzes") });
     items.push({ label: t("m.settings"), id: "m-settings", fn: () => openFromTitle("settings") });
     items.push({ label: t("m.help"), id: "m-help", fn: () => openFromTitle("help") });
     if (platform.signedIn() && platform.inviteLink()) items.push({ label: t("starhermit.invite"), id: "m-invite", fn: copyInvite });
@@ -526,15 +615,20 @@ function field(id: string, label: string, w: number, control: () => void): void 
 function setupScreen(L: Layout): void {
   if (ui.back()) { showTitle(); return; }
   const f = app.setup;
-  const RULESETS = ["duel", "circuit"];
+  const choices = ["duel", "circuit", ...Object.keys(Rules.VARIANTS)];
+  const clocks = Object.keys(Match.CLOCKS);
   const DIFFS = Object.values(AI.DIFFICULTIES) as { key: string; blurb: string }[];
   const start = (): void => {
-    const ruleset = RULESETS[f.ruleset]!;
+    const choice = choices[f.ruleset]!;
+    const variant = Rules.VARIANTS[choice as keyof typeof Rules.VARIANTS];
+    const ruleset = variant?.ruleset ?? choice;
     const difficulty = DIFFS[f.difficulty]!.key;
-    const players = ruleset === "circuit" ? f.players + 2 : 2;
+    const players = choice === "circuit" ? f.players + 2 : 2;
     const humans = f.humans + 1;
     const seed = f.seed.trim() && /^\d+$/.test(f.seed.trim()) ? Number(f.seed.trim()) >>> 0 : null;
-    const def = (Content.practiceDef as (d: string, r: string, s: number | null, p: number) => Def)(difficulty, ruleset, seed, players);
+    const def = Content.practiceDef(difficulty, ruleset, seed, players, variant ? choice : null) as Def;
+    if (humans > 1) def.hotseat = true;
+    if (players === 2 && (f.target || f.speed)) def.table = { target: Match.MATCH_TARGETS[f.target]!, speed: clocks[f.speed]! };
     def.theme = (Content.THEMES[f.theme] ?? Content.THEMES[0]!).key;
     startGame(def, { humanSeats: [...Array(Math.min(humans, players)).keys()] });
   };
@@ -542,8 +636,8 @@ function setupScreen(L: Layout): void {
     ui.style(__l10nStyle("page-title")).label(t("setup.title"));
     section("setup-form", inner, (w) => {
       ui.style(__l10nStyle("tagline")).paragraph(t("setup.desc"), w);
-      field("f-ruleset", t("setup.ruleset"), w, () => { f.ruleset = ui.id("sel-ruleset").select(t("setup.ruleset"), f.ruleset, [t("setup.duel"), t("setup.circuit")]); });
-      field("f-difficulty", t("setup.difficulty"), w, () => { f.difficulty = ui.id("sel-difficulty").select(t("setup.difficulty"), f.difficulty, DIFFS.map((d) => `${aiLabel(d.key)} — ${t(`ai.${d.key}.b`, null, d.blurb)}`)); });
+      field("f-ruleset", t("setup.ruleset"), w, () => { f.ruleset = ui.style(__l10nStyle({ maxWidth: w })).id("sel-ruleset").select(t("setup.ruleset"), f.ruleset, [t("setup.duel"), t("setup.circuit"), ...choices.slice(2).map(variantName)]); });
+      field("f-difficulty", t("setup.difficulty"), w, () => { f.difficulty = ui.style(__l10nStyle({ maxWidth: w })).id("sel-difficulty").select(t("setup.difficulty"), f.difficulty, DIFFS.map((d) => `${aiLabel(d.key)} — ${t(`ai.${d.key}.b`, null, d.blurb)}`)); });
       if (f.ruleset === 1) field("f-players", t("setup.players"), w, () => { f.players = ui.id("sel-players").select(t("setup.players"), f.players, ["2", "3", "4"]); });
       field("f-humans", t("setup.humans"), w, () => { f.humans = ui.id("sel-humans").select(t("setup.humans"), f.humans, [t("setup.h1"), t("setup.h2")]); });
       field("f-theme", t("setup.theme"), w, () => { f.theme = ui.id("sel-theme").select(t("setup.theme"), f.theme, Content.THEMES.map((th: { key: string; label: string }) => themeLabel(th))); });
@@ -551,6 +645,17 @@ function setupScreen(L: Layout): void {
         f.seed = ui.textField("f-seed-input", f.seed, { maxChars: 10, width: w, placeholder: t("setup.random") }).replace(/[^\d]/g, "");
         if (ui.submitted("f-seed-input")) start();
       });
+      if (f.ruleset !== 1 || f.players === 0) {
+        field("f-target", t("table.target"), w, () => { f.target = ui.id("sel-target").select(t("table.target"), f.target, Match.MATCH_TARGETS.map((n) => n ? t("table.points", { n }) : t("table.oneGame"))); });
+        field("f-clock", t("table.clock"), w, () => {
+          const names = clocks.map((key) => {
+            const rule = Match.CLOCKS[key as keyof typeof Match.CLOCKS];
+            const label = t(`table.clock.${key}`, null, rule.label);
+            return rule.reserve ? t("table.clockOption", { label, time: fmtClock(rule.reserve), delay: rule.delay / 1000 }) : label;
+          });
+          f.speed = ui.style(__l10nStyle({ maxWidth: w })).id("sel-speed").select(t("table.clock"), f.speed, names);
+        });
+      }
     });
   }, (inner) => backRow(inner, t("btn.back"), showTitle, () => { if (btn(t("setup.start"), "f-start", ["btn-primary"])) start(); }));
 }
@@ -559,25 +664,37 @@ function resultsScreen(L: Layout): void {
   const s = app.session;
   if (!s?.result) { showTitle(); return; }
   const { def, result: res, goalReport: rep, state } = s;
+  const me = s.online?.seat ?? 0;
   const won = rep!.won;
-  const markers = (Rules.RULESETS as Record<string, { markers: number }>)[state.cfg.ruleset]!.markers;
+  const markers = Rules.markerCount(state.cfg);
   const stars = def.kind === "journey" ? starsFor(def, rep!, state, s.thinkingMs) : 0;
   const next = nextContent();
-  if (ui.back()) { showTitle(); return; }
+  if (ui.back()) { if (s.online) openOnline(); else showTitle(); return; }
   page("results", L, (inner) => {
     const aw = Math.min(inner, L.lh < 760 ? 192 : 384);
     art("result-art", won ? "art-victory" : "art-road", aw, aw * 400 / 640);
     ui.style(__l10nStyle("headline")).label(t(won ? "res.victory" : "res.road"));
-    ui.style(__l10nStyle("tagline-center")).paragraph(t(res.winner === 0 ? "res.lineYou" : "res.line", {
-      name: defName(def), who: seatName(res.winner), reason: t(`reason.${res.reason}`, null, res.reason), turns: state.turnNum, time: fmtClock(s.thinkingMs),
-    }), inner);
+    if (s.series) {
+      const text = s.series.winner === null ? matchLine(s.series) : t("table.matchWon", { who: seatName(s.series.winner), first: s.series.scores[0]!, second: s.series.scores[1]! });
+      ui.style(__l10nStyle("tagline-center")).paragraph(text, inner);
+    }
+    const rating = s.online?.view.ratings?.[me];
+    if (rating != null) ui.style(__l10nStyle("tagline-center")).paragraph(t("online.rating", { n: rating }), inner);
+    const finish = { who: seatName(res.winner), reason: t(`reason.${res.reason}`, null, res.reason), turns: state.turnNum };
+    const line = s.online ? t("online.finishedLine", finish) : t(res.winner === me ? "res.lineYou" : "res.line", {
+      ...finish, name: defName(def), time: fmtClock(s.thinkingMs),
+    });
+    ui.style(__l10nStyle("tagline-center")).paragraph(line, inner);
     if (def.kind === "journey") ui.row("stars-row", () => { ui.style(__l10nStyle("stars-big")).label(starsText(stars), { tooltip: t("stars.aria", { n: stars }) }); }, { width: inner, justify: "center" });
     section("breakdown", inner, (w) => {
       ui.style(__l10nStyle("section-title")).label(t("res.breakdown"));
       ui.grid("breakdown-grid", () => {
-        for (const b of res.breakdown) { ui.style(__l10nStyle("cell")).label(t(`bd.${b.key}`, null, b.label)); ui.style(__l10nStyle("cell")).label(String(b.value)); }
+        for (const b of res.breakdown) {
+          ui.style(__l10nStyle("cell")).label(t(s.online && b.key === "total" ? "online.gamePoints" : `bd.${b.key}`, null, b.label));
+          ui.style(__l10nStyle("cell")).label(String(b.value));
+        }
       }, { columns: [{ fr: 1 }, { width: "auto", align: "end" }], gap: 0, width: w, rowStyle: "score-row" });
-      ui.style(__l10nStyle("tagline")).paragraph(t("res.strikes", { mine: state.stats.hits[0], theirs: state.stats.hits.slice(1).reduce((a: number, b: number) => a + b, 0), off: state.off[0], total: markers }), w);
+      ui.style(__l10nStyle("tagline")).paragraph(t("res.strikes", { mine: state.stats.hits[me], theirs: state.stats.hits.reduce((a: number, b: number, seat: number) => a + (seat === me ? 0 : b), 0), off: state.off[me], total: markers }), w);
     });
     if (rep!.items.length) {
       section("goals", inner, (w) => {
@@ -598,22 +715,169 @@ function resultsScreen(L: Layout): void {
         }
       });
     }
-    section("mastery", inner, (w) => {
+    if (!s.online || s.online.view.replay) section("mastery", inner, (w) => {
       ui.style(__l10nStyle("section-title")).label(t("res.mastery"));
       const m = masteryTitle();
       ui.paragraph(t("res.masteryLine", { title: m.title, stars: m.stars }), w);
-      ui.style(__l10nStyle("tagline")).paragraph(t("res.versions", { seed: state.cfg.seed, r: Rules.RULES_VERSION, c: Content.CONTENT_VERSION }), w);
+      ui.style(__l10nStyle("tagline")).paragraph(t("res.versions", { seed: s.cfg.seed, r: Rules.RULES_VERSION, c: Content.CONTENT_VERSION }), w);
       if (btn(t("res.copyReplay"), "r-replay")) copyReplay();
+      if (btn(t("study.review"), "r-study")) openReview();
     });
     const lb = s.lbPost ? (!s.lbResult ? t("starhermit.leaderboardPosting") : !s.lbResult.posted ? t("starhermit.leaderboardNotPosted") : s.lbResult.rank ? t("starhermit.leaderboardRank", { rank: s.lbResult.rank ?? 0 }) : t("starhermit.leaderboardPosted")) : null;
     if (lb) ui.style(__l10nStyle("tagline-center")).paragraph(lb, inner);
   }, (inner) => {
     ui.row("results-actions", () => {
-      if (btn(t("btn.menu"), "r-menu")) { showTitle(); }
-      if (btn(t("btn.retry"), "r-retry")) retry();
+      if (btn(t(s.online ? "online.back" : "btn.menu"), "r-menu")) { if (s.online) openOnline(); else showTitle(); }
+      if (!s.online && (!s.series || s.series.winner !== null) && btn(t("btn.retry"), "r-retry")) retry();
+      if (s.series && s.series.winner === null) {
+        const waiting = s.online?.view.ready[me];
+        const disabled = !!s.online && (!Online.link.connected || Online.link.pending || !!waiting);
+        if (btn(t(waiting ? "online.waitTurn" : "table.nextGame"), "r-continue", ["btn-primary"], { disabled })) continueMatch();
+      }
       if (next && btn(t(def.kind === "journey" ? "btn.nextStage" : "btn.nextLesson"), "r-next", ["btn-primary"])) startGame(next, { humanSeats: [0] });
     }, { width: inner, spacing: 10, justify: "center" });
   });
+}
+
+function reviewAction(action: { type: string; from?: number | "rail"; to?: number | "off"; die?: number }): string {
+  if (action.type === "move") {
+    const from = action.from === "rail" ? t("place.rail") : t("place.point", { n: Number(action.from) + 1 });
+    const to = action.to === "off" ? t("place.off") : t("place.point", { n: Number(action.to) + 1 });
+    return t("hint.move", { from, to, die: action.die ?? 0 });
+  }
+  const labels: Record<string, string> = { roll: "btn.roll", double: "btn.double", accept: "btn.accept", decline: "btn.decline" };
+  return t(labels[action.type] ?? `study.action.${action.type}`, null, action.type);
+}
+
+function reviewScreen(L: Layout): void {
+  const study = app.study!;
+  const nav = app.review;
+  if (ui.back()) { closeReview(); return; }
+  const entries = nav.onlyBlunders ? study.reviewRows.filter((row) => row.blunder) : study.reviewRows;
+  if (nav.focusIndex !== null) {
+    const index = entries.findIndex((row) => row.index === nav.focusIndex);
+    if (index >= 0) { nav.index = index; nav.focusIndex = null; }
+  }
+  nav.index = Math.min(nav.index, Math.max(0, entries.length - 1));
+  const row = entries[nav.index];
+  const current = row ? (nav.after ? row.after : row.before) : study.state;
+  if (nav.painted !== current) {
+    nav.painted = current;
+    render.sync(current, []);
+    render.settle();
+    const move = row?.chosen;
+    if (row && move?.type === "move" && move.from != null && move.to != null) {
+      const origin = move.from === "rail" ? { x: 0, z: 0 } : render.pointPos(move.from);
+      const target = move.to === "off" ? render.offPos(current.cfg.players, row.seat, row.before.off[row.seat]) : render.pointPos(move.to);
+      render.setSelection(origin, [target]);
+    } else render.clearSelection();
+  }
+  const f = frame();
+  const width = Math.min(L.lw - 24, 690);
+  const top = ui.place("study-summary", { anchor: "top", x: 0, y: 8 }, () => {
+    ui.style(__l10nStyle("section-title")).heading(t("study.review"));
+    if (row) {
+      ui.paragraph(t("study.turn", { turn: row.turn, who: seatName(row.seat), index: nav.index + 1, total: entries.length }), width);
+      ui.paragraph(t("study.played", { move: reviewAction(row.chosen) }), width);
+      if (row.chosen.type !== "move") ui.paragraph(cubeSummary(current), width);
+      if (row.loss > 0.001) ui.paragraph(t("study.better", { move: reviewAction(row.better), loss: row.loss.toFixed(2) }), width);
+      if (row.blunder) ui.style(__l10nStyle("badge")).label(t("study.blunder"));
+    } else ui.paragraph(t(study.reviewStats ? "study.empty" : "study.analyzing"), width);
+    if (study.reviewStats) {
+      const stats = study.reviewStats[0]!;
+      if (stats.performance != null) ui.paragraph(t("study.performanceSeat", { who: seatName(0), n: stats.performance, blunders: stats.blunders }), width);
+    }
+  }, { width, spacing: 5 });
+  const bottom = ui.place("study-actions", { anchor: "bottom", x: 0, y: 12 }, () => {
+    const filter = ui.id("study-blunders").checkbox(t("study.onlyBlunders"), nav.onlyBlunders);
+    if (filter !== nav.onlyBlunders) { nav.onlyBlunders = filter; nav.index = 0; nav.after = false; }
+    ui.row("study-nav", () => {
+      if (btn(t("btn.back"), "study-back")) closeReview();
+      if (btn("‹", "study-prev", [], { disabled: nav.index === 0, tooltip: t("study.previous") })) { nav.index--; nav.after = false; }
+      if (btn(nav.after ? t("study.before") : t("study.after"), "study-flip", [], { disabled: !row })) nav.after = !nav.after;
+      if (btn("›", "study-next", [], { disabled: nav.index + 1 >= entries.length, tooltip: t("study.next") })) { nav.index++; nav.after = false; }
+    }, { width, spacing: 8, justify: "center" });
+  }, { width, spacing: 5, align: "center" });
+  const left = f.safeArea.left, right = f.width - f.safeArea.right;
+  const y = top.y + top.height + 6 * L.sc;
+  const h = Math.max(24 * L.sc, bottom.y - y - 6 * L.sc);
+  render.frameBoard({ x: left, y, w: right - left, h }, f.width, f.height);
+}
+
+function historyScreen(L: Layout): void {
+  if (ui.back()) { showTitle(); return; }
+  const games = recentReviews();
+  const history = platform.getProgress().reviews;
+  const records = Object.values(history);
+  const totals = records.reduce((all, game) => {
+    const stats = game.seats[0];
+    if (!stats) return all;
+    all.rolls += stats.rolls;
+    all.doubles += stats.doubles;
+    all.luck += stats.diceLuck;
+    if (stats.performance != null) { all.accuracy += stats.performance * stats.decisions; all.decisions += stats.decisions; }
+    return all;
+  }, { rolls: 0, doubles: 0, luck: 0, accuracy: 0, decisions: 0 });
+  page("history", L, (inner) => {
+    ui.style(__l10nStyle("page-title")).label(t("study.history"));
+    ui.paragraph(t("study.record", { games: records.length, wins: records.filter((game) => game.winner === 0).length }), inner);
+    ui.paragraph(t("study.dice", { rolls: totals.rolls, doubles: totals.doubles, luck: totals.luck.toFixed(1) }), inner);
+    if (totals.decisions) ui.paragraph(t("study.average", { n: Math.round(totals.accuracy / totals.decisions) }), inner);
+    const blunders = games.flatMap((game) => (game.blunders ?? []).map((entry) => ({ game, ...entry })));
+    if (blunders.length) section("blunder-log", inner, (w) => {
+      ui.style(__l10nStyle("section-title")).heading(t("study.blunderLog"));
+      for (const entry of blunders.slice(0, 30)) {
+        const label = t("study.blunderPick", { name: defName(entry.game.def), turn: entry.turn, loss: entry.loss.toFixed(2) });
+        if (btn(label, `blunder-${entry.game.id}-${entry.index}`, [], {}, w)) openReview(entry.game, entry.index);
+      }
+    });
+    for (const game of games) {
+      const record = history[game.id];
+      section(`study-game-${game.id}`, inner, (w) => {
+        if (btn(t("study.game", { name: defName(game.def), date: new Date(game.startedAt).toISOString().slice(0, 10) }), `study-open-${game.id}`, [], {}, w)) openReview(game);
+        if (record) ui.paragraph(t("study.result", { who: record.winner === 0 ? t("seat.you") : t("seat.rival", { n: record.winner }), points: record.points }), w);
+      });
+    }
+  }, (inner) => backRow(inner, t("btn.back"), showTitle));
+}
+
+function quizzesScreen(L: Layout): void {
+  if (ui.back()) { showTitle(); return; }
+  page("quizzes", L, (inner) => {
+    ui.style(__l10nStyle("page-title")).label(t("study.quizzes"));
+    const complete = platform.getProgress().quizzes;
+    for (const quiz of Tactics.QUIZZES) {
+      const title = t(`quiz.${quiz.id}.title`);
+      if (btn(complete[quiz.id] ? `✓ ${title}` : title, `q-${quiz.id}`, [], {}, inner)) openQuiz(quiz);
+    }
+  }, (inner) => backRow(inner, t("btn.back"), showTitle));
+}
+
+function quizScreen(L: Layout): void {
+  const quiz = app.quiz!;
+  if (ui.back()) { go("quizzes"); return; }
+  const { choice, answer } = quiz;
+  const correct = answer !== null && choice.answers.includes(answer);
+  const width = Math.min(570, L.lw - 24);
+  const top = ui.place("quiz-title", { anchor: "top", x: 0, y: 8 }, () => {
+    ui.style(__l10nStyle("section-title")).heading(t(`quiz.${choice.id}.title`));
+    ui.paragraph(t(`quiz.${choice.id}.prompt`), width);
+    if (choice.roll) diceForQuiz(choice.roll, width);
+  }, { width, spacing: 6 });
+  const bottom = ui.place("quiz-options", { anchor: "bottom", x: 0, y: 8 }, () => {
+    if (answer !== null) ui.paragraph(t(`quiz.${choice.id}.${correct ? "correct" : "retry"}`), width);
+    choice.choices.forEach((cmd, i) => {
+      if (btn(reviewAction(cmd), `quiz-choice-${i}`, correct && i === answer ? ["btn-primary"] : [], { disabled: correct }, width)) answerQuiz(i);
+    });
+    if (btn(t("btn.back"), "quiz-back")) go("quizzes");
+  }, { width, spacing: 6 });
+  const f = frame();
+  const y = top.y + top.height + 6 * L.sc;
+  render.frameBoard({ x: f.safeArea.left, y, w: f.width - f.safeArea.left - f.safeArea.right, h: Math.max(24 * L.sc, bottom.y - y - 6 * L.sc) }, f.width, f.height);
+}
+
+function diceForQuiz(roll: number[], width: number): void {
+  ui.style(__l10nStyle("turn")).paragraph(roll.map((value) => t("die.aria", { n: value })).join(" · "), width);
 }
 
 function keysText(): string {
@@ -645,7 +909,7 @@ function settingsScreen(L: Layout): void {
     });
     section("set-access", inner, (w) => {
       ui.style(__l10nStyle("section-title")).label(t("set.access"));
-      for (const [key, label] of [["leftHanded", "set.lh"], ["haptics", "set.hap"], ["toggleSelect", "set.ts"]] as const) {
+      for (const [key, label] of [["leftHanded", "set.lh"], ["haptics", "set.hap"], ["toggleSelect", "set.ts"], ["showPips", "set.pips"]] as const) {
         const v = ui.id(`s-${key}`).checkbox(t(label), st[key]);
         if (v !== st[key]) setSetting(key, v);
       }

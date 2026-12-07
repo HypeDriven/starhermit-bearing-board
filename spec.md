@@ -9,17 +9,17 @@
 | | |
 |---|---|
 | Genre | Turn-based race board game (original rules family, two rulesets) |
-| Players | 1 human vs 1–3 deterministic AI rivals; 2-human pass-and-play on one device (practice only) |
+| Players | 1 human vs 1–3 deterministic AI rivals, 2-human pass-and-play, or a two-seat platform match |
 | Session length | Practice duel 10–20 min; lessons 1–3 min; endgame stages 3–6 min; four-caravan circuits up to 25 min |
-| Platforms | StarHermit engine 1.55.0 script game (host API 1.55): natively in the StarHermit client and in desktop and mobile browsers through the engine's web runtime; portrait and landscape |
+| Platforms | StarHermit engine 1.58.0 script game (host API 1.58): natively in the StarHermit client and in desktop and mobile browsers through the engine's web runtime; portrait and landscape |
 | Rendering | `starhermit:scene` (three.js-like) perspective scene, all geometry procedural, the engine's post effects; the HUD and screens in `starhermit:ui` over it |
-| Offline | Fully playable without any server; a guest makes no platform call. The daily's UTC day is the device's clock |
+| Offline | Local modes and the daily are playable without a server. The daily uses the device's UTC day. Online play requires an account. |
 
 File map (everything that ships or is run):
 
 | Path | Responsibility |
 |---|---|
-| `starhermit.txt` | Manifest: name, description, owner, `server=score-script.js`, cover, `launch=index.html`, `engine.*` (api 1, entry `native/main.ts`, version 1.55.0, minor 32, capabilities platform, storage, clipboard), `control.*` keys and `engine.gamepad.*` pads |
+| `starhermit.txt` | Manifest: name, description, owner, `server=score-script.js`, cover, `launch=index.html`, `engine.*` (api 1, entry `native/main.ts`, version 1.58.0, minor 58, capabilities platform, storage, clipboard), `control.*` keys and `engine.gamepad.*` pads |
 | `index.html`, `starhermit-files.json` | The engine's web loader and file index, written by `npm run package` (`starhermit package --web .`); never edited |
 | `native/main.ts` | Entry module: session controller (`Session`), goals, stars, achievements, app phases, commands, selection, the board cursor, pause / leave / restart, results, input (actions, pointer, touch) |
 | `native/screens.ts` | HUD, rails, tray, lesson card, stakes and pause dialogs, toasts and the full-window screens in `starhermit:ui`; layouts by window size; frames the board in what the HUD leaves |
@@ -34,7 +34,8 @@ File map (everything that ships or is run):
 | `js/progress.js`, `js/settings.js` | Progress document, conflict merge, browser-build cloud save reader; the game's options and the browser-build settings migration |
 | `assets/strings.json` | Every player-facing string in the nine required locales and complete regional variants (the engine's `strings`; account lines are its `starhermit.*`) |
 | `assets/ui-style.json` | `tools/ui-style.css` converted by `starhermit css` (`npm run css`) |
-| `score-script.js` | StarHermit platform script (`server=`): range-checks a finished game's match points and posts them to the `high-score` leaderboard |
+| `score-script.js` | StarHermit platform script (`server=`), bundled from the rules, series and online table authority. It also accepts solo match points for the `high-score` leaderboard. |
+| `native/online.ts`, `native/online-screens.ts` | Ranked queue, current rating, invitations, private rooms, saved matches and authoritative game connection |
 | `server.js` | Local dev server (not packaged): static host plus same-origin `/api/v1` (time, authoritative sessions, replay) running the same `rules.js` |
 | `assets/`, `sfx/`, `cover.jpg`, `coverart.png`, `icon.png` | Key art and results art, 21 Opus clips with manifests, store cover and icon |
 | `tests/` | Node tests (rules, replay, content, server, progress, strings) and `native.mjs` (engine checks with `tests/native/*.play`) |
@@ -57,6 +58,10 @@ File map (everything that ships or is run):
 **Session shape.** Roll → pick → pick → (rival thinks 650 ms per command) → roll… A duel is about 40 turns per side. Undo (practice/journey/challenge) rewinds to the last roll; hints name the sharp AI's first move. The results screen gives the stakes × sweep breakdown, per-goal ticks, journey stars, achievements, and one-click `Retry` / `Next stage`.
 
 **Emotional beat.** The strike: a 26-particle brass burst, a camera nudge, a wooden knock and a 40 ms haptic pulse when a lone marker is sent to the rail, followed by the quiet tension of having to re-enter it in the rival's home stretch.
+
+**Online tables.** A ranked standard duel uses a first-to-three series and Steady reserve clocks. Each account starts at Elo 1500, and the result adjusts both ratings using K=32. Private rooms can set the variant, point target, and a live clock or one, two, or three days per turn. A player can reopen their games from the lobby, where the active player and correspondence deadline are shown. The offer and answer of a cube hand the decision and deadline to the appropriate player. The server keeps time while the board is closed. Both seats ready to advance to the next leg. A concession or expiry forfeits the match.
+
+**Two-seat events.** A sit-and-go starts when the open room fills. A scheduled room activates at the chosen time once both seats have joined. The server keeps the scheduled start even if both players disconnect.
 
 ## 4. Core loop and rules contract
 
@@ -118,7 +123,14 @@ Worked example: seat 0 accepted a redouble (cube 4), then bore off its 15th mark
 | Journey | 40 stages in 5 chapters of 8 (Departure, Open Road, Home Stretch, Brass Stakes, Grand Circuit); every 8th is a Mastery stage with `maxTurns` | casual → steady → sharp | yes / yes | no | All stages open from the start; stars and best turns persist; `Next stage` on results |
 | Learn | 6 lessons with scripted dice and step cards (roll & travel, blots, rail, doubles, bearing off, cube) | casual | yes / yes | no | `Finish lesson` marks it done; `Replay tutorials` in settings clears |
 | Challenges | 8 constrained tables: Sprint (move limit 70), Blitz Clock (4 min thinking), Bare Rail, Sharp Table, High Brass (win at 4+), Clean Hands (≤2 hits taken), Caravan Master (4-seat circuit), Photo Finish (14-turn endgame) | steady/sharp | yes / yes | no | Cleared only when every goal is met |
-| Practice setup | Ruleset, difficulty, seats (circuit 2–4), humans 1–2, theme, optional seed | chosen | yes / yes | no | Two humans = pass-and-play on one device; seats beyond the humans are AI |
+| Practice setup | Ruleset, opening variant, difficulty, seats, theme, optional seed, point target and clock | chosen | undo in untimed play, hints | no | Two humans can share one device. Two-player tables can run as a match. |
+| Tactical quizzes | Authored checker plays and cube decisions on the board | none | retry an answer | no | Shows the reason and remembers solved positions. |
+
+**Openings and regional rules.** Hypergammon starts with three markers per seat. Nackgammon uses an extra pair on each side's far points. Narde and Nardi use the same cubeless, non-hitting head race. The head allowance and six-point-block rule use the actual move search. Tavla and Takhte use opposing tracks, no cube, a two-point sweep, and protect a home-board hit from being run away on the same turn.
+
+**Local matches.** A table can play a single game or continue until one seat reaches 1, 3, 5, 7, 9 or 11 points. Between games each seat keeps its score and the standing cube keeps its value and owner. The next game uses a fresh seed. A match can also resume after closing the app between games. Quick gives each seat 2 minutes of reserve and a 4-second delay. Steady gives 5 minutes and 8 seconds. Thoughtful gives 12 minutes and 12 seconds. Roll and moves share the same turn delay, and the clock pauses with the table.
+
+**Study.** Review Game shows each non-forced checker or cube decision, the two positions and the engine's stronger line. Estimated performance and blunders come from position analysis. Dice luck compares the total available pips with the expected total for the rolls taken. The profile retains compact summaries in the cloud save and up to 16 replayable games on the device. The blunder log links straight to the relevant decision. The pip count stays available in portrait and can be hidden in Settings.
 
 Difficulty curve: chapter 1 is full duels vs casual with layouts that teach columns, splits and exposure; chapter 2 forces hits and rail work vs steady; chapter 3 is pure endgame counting with sharp sprints; chapter 4 adds the cube and `minPoints` goals; chapter 5 moves to the circuit ruleset with 2, 3 then 4 caravans. Journey stars feed mastery titles (`MASTERY_TIERS`: Packer 0, Wayfarer 10, Pathfinder 30, Guide 60, Master of Roads 90, Grand Bearer 120). Nine achievements (`ACHIEVEMENTS`) unlock idempotently in `applyOutcome`: first win, first sweep, 20 and 40 journey stages, 7 daily days, 50 lifetime hits, four-caravan circuit win, win at cube ≥ 4, 100 games.
 
@@ -308,7 +320,7 @@ QA bar: a new player reaches a rolling table in one click; every feature in §5�
 ## Design intent not yet implemented
 
 - Presence, activity start/end, a separate daily leaderboard, and platform-side achievement unlocks.
-- A concede control in the pause dialog.
+- A concede control for local tables.
 - A rendered brass stakes cube on the board (currently a HUD badge).
 
 <!-- regional-localization:start -->
@@ -319,9 +331,9 @@ The string tables include complete regional variants for `fr-BE`, `en-SG`, `en-H
 
 <!-- regional-localization:end -->
 
-## Engine 1.55.0
+## Engine 1.58.0
 
-Browser play uses the StarHermit 1.55.0 web runtime on WebGPU, or WebGL 2 where WebGPU is missing. Automatic ray-traced shadows are enabled on supported Vulkan devices, with mapped-shadow fallbacks elsewhere. Packaging creates block-compressed runtime textures and compressed glTF copies, retaining original image fallbacks.
+Browser play uses the StarHermit 1.58.0 web runtime on WebGPU, or WebGL 2 where WebGPU is missing. Automatic ray-traced shadows are enabled on supported Vulkan devices, with mapped-shadow fallbacks elsewhere. On High and Ultra tiers, the key directional light uses 1.58.0 contact-hardening PCSS shadows (`shadow.penumbra`) so checker bases stay sharp against the leather field while frame rims and lifted pieces soften with height. Packaging creates block-compressed runtime textures and compressed glTF copies, retaining original image fallbacks.
 
 The help screen replays through retained native UI while its contents, options, layout and key bindings are unchanged.
 
@@ -331,4 +343,4 @@ Higher graphics tiers use native per-object motion blur for moving pieces and ef
 
 On engine 1.53.0 and later, browser play through WebGL 2 compiles a frame's shader programs together and holds that frame until they are linked, blends skinned meshes in one pass, reuses the window pass's depth, and uses a hardware WebGL 2 context when WebGPU's adapter is software.
 
-On engine 1.55.0 (host API minor 55), slow devices get the engine's resolution and quality budget at the lowest graphics levels.
+Options offers the engine's Auto and Custom graphics modes. Auto uses browser GPU timing where WebGPU supports it and keeps the render scale steady through hitches it cannot fix. The board and checkers disable projected decals so compatible effects can reuse depth from the main pass.

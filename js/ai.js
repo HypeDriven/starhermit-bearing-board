@@ -5,7 +5,7 @@
 // state, so the same position always produces the same AI decision.
 
 import {
-  createRng, hashSeed, legalMoves, pipCount, distanceOf, canDouble,
+  createRng, hashSeed, legalMoves, pipCount, distanceOf, canDouble, applyMoveRaw,
   POINTS, HOME_DIST,
 } from './rules.js';
 
@@ -36,7 +36,7 @@ export function evaluate(state, p, w) {
       if (cell.count === 1) {
         score += w.blot;
         // Blots an opponent can reach are worth even less.
-        if (blotExposed(state, q, i)) score += w.exposed;
+        if (state.cfg.variant !== 'narde' && state.cfg.variant !== 'nardi' && blotExposed(state, q, i)) score += w.exposed;
       } else if (cell.count >= 2) {
         score += w.made;
         if (dist >= HOME_DIST) score += w.homeMade;
@@ -81,6 +81,7 @@ function cloneForSearch(state) {
     rail: state.rail.slice(),
     off: state.off.slice(),
     cube: { ...state.cube, pending: state.cube.pending ? { ...state.cube.pending } : null },
+    ...(state.turnRules ? { turnRules: { ...state.turnRules, protectedHits: state.turnRules.protectedHits.slice() } } : {}),
     stats: {
       ...state.stats,
       invalid: state.stats.invalid.slice(), hits: state.stats.hits.slice(),
@@ -91,18 +92,7 @@ function cloneForSearch(state) {
 
 // Apply a move to a search clone without validation (move came from legalMoves).
 function applyInPlace(state, p, move) {
-  const at = (i) => state.points[i];
-  if (move.from === 'rail') state.rail[p] -= 1;
-  else {
-    at(move.from).count -= 1;
-    if (at(move.from).count === 0) at(move.from).owner = -1;
-  }
-  if (move.to === 'off') state.off[p] += 1;
-  else {
-    const dest = at(move.to);
-    if (move.hit) { state.rail[dest.owner] += 1; dest.owner = p; dest.count = 1; }
-    else { dest.owner = p; dest.count += 1; }
-  }
+  applyMoveRaw(state, p, move, null);
   state.movesLeft.splice(state.movesLeft.indexOf(move.die), 1);
 }
 
@@ -178,6 +168,18 @@ function simulateScore(state, seat, moves, w) {
   const work = cloneForSearch(state);
   for (const m of moves) applyInPlace(work, seat, m);
   return evaluate(work, seat, w);
+}
+
+export function analysisValue(state, seat) {
+  return Math.tanh(evaluate(state, seat, WEIGHTS.sharp) / 180);
+}
+
+export function moveValue(state, seat, move, budget = 800) {
+  const work = cloneForSearch(state);
+  applyInPlace(work, seat, move);
+  const rest = planTurn(work, seat, 'sharp', budget).moves;
+  for (const next of rest) applyInPlace(work, seat, next);
+  return analysisValue(work, seat);
 }
 
 // Should `seat` offer the stakes cube before rolling? (duel only)

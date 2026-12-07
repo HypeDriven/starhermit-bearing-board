@@ -1,0 +1,15 @@
+# Signed-out Photo Finish. Use the board's accessible point and tray names.
+# viewport 960x540
+until 300 Play now
+touch =Challenges
+until 120 Photo Finish
+touch =Photo Finish
+until 600 You to roll
+frames 70
+expect borne off 3/15
+touch =Roll
+until 120 You to move
+frames 10
+touch =point 3
+touch =bear off
+until 120 borne off 4/15

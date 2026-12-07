@@ -16,10 +16,14 @@ import * as ui from "starhermit:ui";
 import { onSessionEnded } from "starhermit:platform";
 import * as Rules from "../js/rules.js";
 import * as Content from "../js/content.js";
+import * as Match from "../js/match.js";
+import * as Review from "../js/review.js";
+import * as Tactics from "../js/tactics.js";
 import * as AI from "../js/ai.js";
 import * as render from "./render.ts";
 import * as audio from "./audio.ts";
 import * as platform from "./platform.ts";
+import * as Online from "./online.ts";
 import { lookFor } from "./quality.ts";
 import { t } from "./i18n.ts";
 import { achDesc, achLabel, defName, fmtClock, type Def } from "./names.ts";
@@ -28,6 +32,7 @@ import { drawScreens } from "./screens.ts";
 
 const BUILD_VERSION = "1.0.0";
 const AI_THINK_MS = 650;
+const analysisQueue = new Set<Session>();
 
 // The rules state (js/rules.js createGame / applyCommand), typed loosely: the rules are untyped JS.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -38,7 +43,14 @@ export type Result = { winner: number; points: number; cubeValue: number; factor
 type Move = { from: number | "rail"; to: number | "off"; die: number; hit?: boolean };
 type Goal = { key: string; vars: Record<string, string | number>; met: boolean };
 export type GoalReport = { items: Goal[]; won: boolean; complete: boolean; allMet: boolean };
-type Snapshot = { version: 1; cfg: unknown; log: Cmd[]; hash: string; defId: string; defKind: string; def: Def; thinkingMs: number; savedAt: string };
+type Series = ReturnType<typeof Match.createMatch>;
+type LiveClock = ReturnType<typeof Match.createClock>;
+type Snapshot = { version: 1; cfg: unknown; log: Cmd[]; hash: string; defId: string; defKind: string; def: Def; thinkingMs: number; savedAt: string;
+  humanSeats?: number[]; series?: Series | null; clock?: LiveClock; startedAt?: number };
+type Summary = platform.Progress["reviews"][string];
+type ReviewRow = { index: number; turn: number; seat: number; before: State; after: State; blunder: boolean; chosen: Cmd; better: Cmd; loss: number };
+type Archive = { id: string; cfg: ReturnType<typeof defToConfig>; log: Cmd[]; def: Def; startedAt: number;
+  blunders?: { index: number; turn: number; loss: number }[] };
 
 /** Game-clock milliseconds (pauses while suspended; advances in headless checks). */
 const nowMs = (): number => frame().time * 1000;
@@ -65,14 +77,24 @@ export class Session {
   newAchievements: { key: string; label: string; desc: string }[] = [];
   lbPost: Promise<{ posted: boolean; rank: number | null }> | null = null;
   lbResult: { posted: boolean; rank: number | null } | null = null;
+  series: Series | null;
+  online: { view: Online.TableView; seat: number; clockAt: number } | null = null;
+  private clock: LiveClock;
+  private clockStart: number | null = null;
+  private analyst: Generator<ReviewRow | null, Summary["seats"], unknown> | null = null;
+  reviewRows: ReviewRow[] = [];
+  reviewStats: Summary["seats"] | null = null;
 
-  constructor(def: Def, opts: { humanSeats?: number[]; thinkingMs?: number } = {}) {
+  constructor(def: Def, opts: { humanSeats?: number[]; thinkingMs?: number; series?: Series | null; clock?: LiveClock; startedAt?: number } = {}) {
     this.def = def;
     this.cfg = defToConfig(def);
     this.humanSeats = new Set(opts.humanSeats || [0]);
     this.aiDifficulty = def.ai?.difficulty || "steady";
     this.thinkingMs = opts.thinkingMs || 0;
     this.tutorial = def.tutorial ? { step: 0, count: 0, done: false } : null;
+    this.series = opts.series ?? (def.table?.target ? Match.createMatch(def.table.target) : null);
+    this.clock = opts.clock ?? Match.createClock(def.table?.speed ?? "open");
+    this.startedAt = opts.startedAt ?? Date.now();
   }
 
   start(snapshot?: Snapshot | null): void {
@@ -84,14 +106,21 @@ export class Session {
       } catch { /* a damaged save restarts fresh */ }
     }
     if (!this.state) { this.state = Rules.createGame(this.cfg); this.log = []; }
-    if (this.state.winner >= 0) this.finished = true;
+    if (this.state.winner >= 0) {
+      this.finished = true;
+      this.result = this.state.result;
+      this.goalReport = evaluateGoals(this.def, this.state, this.thinkingMs);
+      this.startReview();
+    }
     this.pushSnapshot();
+    if (!this.over) this.startClock();
   }
 
   get over(): boolean { return this.state.winner >= 0; }
 
   isHumanTurn(): boolean {
     if (this.over) return false;
+    if (this.online && (!Online.link.connected || Online.link.pending)) return false;
     if (this.state.phase === "cube") {
       const by = this.state.cube.pending?.by ?? 0;
       return this.humanSeats.has((by + 1) % this.state.cfg.players);
@@ -101,7 +130,7 @@ export class Session {
 
   /** Undo checkpoint: a human decision point (their roll phase). */
   pushSnapshot(): void {
-    if (!this.def.mechanics?.undo) return;
+    if (!this.def.mechanics?.undo || this.clock) return;
     if (!this.isHumanTurn() || this.state.phase !== "roll") return;
     this.snapshots.push({ stateJSON: Rules.serialize(this.state), logLen: this.log.length, thinkingMs: this.thinkingMs });
     if (this.snapshots.length > 40) this.snapshots.shift();
@@ -130,10 +159,38 @@ export class Session {
   /** The thinking clock now (the HUD's timed goal). */
   thinkingNow(): number { return this.thinkingMs + (this.thinkStart ? nowMs() - this.thinkStart : 0); }
 
+  clockNow(): LiveClock {
+    if (this.online) {
+      const { view, clockAt } = this.online;
+      return view.clock ? Match.chargeClock(view.clock, Math.max(0, nowMs() - clockAt)) : null;
+    }
+    return this.clockStart == null ? this.clock : Match.chargeClock(this.clock, nowMs() - this.clockStart);
+  }
+  private stopClock(): void {
+    this.clock = this.clockNow();
+    this.clockStart = null;
+  }
+  private startClock(): void {
+    if (!this.clock || this.clockStart != null || this.paused || this.over) return;
+    const seat = this.state.phase === "cube" ? 1 - this.state.cube.pending.by : this.state.active;
+    this.clock = Match.handClock(this.clock, seat);
+    this.clockStart = nowMs();
+  }
+  checkClock(): void {
+    if (this.online) return;
+    const clock = this.clockNow();
+    if (!clock || this.paused || this.over || clock.seat < 0 || clock.remaining[clock.seat]! > 0) return;
+    this.dispatch({ type: "flag", player: clock.seat });
+    updateAfterStateChange();
+  }
+
   dispatch(cmd: Cmd): { ok: boolean; reason?: string; events?: Ev[] } {
     if (this.over || this.paused) return { ok: false };
     cmd.id = cmd.id || Rules.makeCmdId("bb");
     this.stopThinking();
+    this.stopClock();
+    if (this.clock && this.clock.seat >= 0 && this.clock.remaining[this.clock.seat]! <= 0)
+      cmd = { type: "flag", player: this.clock.seat, id: cmd.id };
     const r = Rules.applyCommand(this.state, cmd);
     if (!r.ok) {
       const reason = (r.events[0] as Ev | undefined)?.reason || "illegal action";
@@ -143,6 +200,7 @@ export class Session {
       announce(t("invalid.announce", { reason: why }), true);
       this.state = r.state; // invalid-action stats are authoritative
       this.startThinking();
+      this.startClock();
       return { ok: false, reason };
     }
     this.state = r.state;
@@ -158,6 +216,7 @@ export class Session {
     if (!this.over) {
       this.pushSnapshot();
       this.startThinking();
+      this.startClock();
       this.persistSnapshot();
     }
   }
@@ -190,17 +249,18 @@ export class Session {
     }
   }
 
-  pause(): void { this.paused = true; clearTimeout(this.aiTimer); this.stopThinking(); }
+  pause(): void { this.paused = true; clearTimeout(this.aiTimer); this.stopThinking(); this.stopClock(); }
   resume(): void {
     if (!this.paused) return;
     this.paused = false;
     this.startThinking();
+    this.startClock();
     this.scheduleAI();
   }
 
   scheduleAI(delay = AI_THINK_MS): void {
     clearTimeout(this.aiTimer);
-    if (this.over || this.paused || this.isHumanTurn()) return;
+    if (this.online || this.over || this.paused || this.isHumanTurn()) return;
     this.aiTimer = setTimeout(() => this.aiStep(), reducedMotion() ? 180 : delay);
   }
   aiStep(): void {
@@ -215,10 +275,13 @@ export class Session {
   }
 
   persistSnapshot(): void {
-    if (this.over) return;
+    if (this.online) return;
+    if (this.over && (!this.series || this.series.winner !== null)) return;
     const snap: Snapshot = {
       version: 1, cfg: this.cfg, log: this.log, hash: Rules.hashState(this.state), defId: this.def.id, defKind: this.def.kind,
-      def: this.def, thinkingMs: this.thinkingMs, savedAt: new Date().toISOString(),
+      def: this.def, thinkingMs: this.thinkingNow(), savedAt: new Date().toISOString(),
+      humanSeats: [...this.humanSeats], series: this.series, clock: this.clockNow(),
+      startedAt: this.startedAt,
     };
     platform.storeSet("snapshot", snap);
   }
@@ -230,6 +293,7 @@ export class Session {
     return {
       schema: 1, build: BUILD_VERSION, contentVersion: Content.CONTENT_VERSION, rulesVersion: Rules.RULES_VERSION,
       seed: this.cfg.seed, initialHash: r.hashes[0], timestampOffset: new Date(this.startedAt).toISOString(),
+      ...(this.def.variant || this.def.table || this.def.kind === "online" ? { config: this.cfg } : {}),
       commands: this.log.slice(), hashes: r.hashes, finalHash: r.finalHash, result: this.state.result,
     };
   }
@@ -245,8 +309,50 @@ export class Session {
     this.finished = true;
     this.result = result;
     this.goalReport = evaluateGoals(this.def, this.state, this.thinkingMs);
-    this.clearPersisted();
+    if (this.series) {
+      const series = Match.scoreGame(this.series, this.series.game, result, this.state.cube);
+      this.series = series;
+      if (series.winner === null) this.persistSnapshot();
+      else this.clearPersisted();
+    } else this.clearPersisted();
     this.newAchievements = applyOutcome(this, result);
+    this.startReview();
+  }
+
+  startReview(): void {
+    if (!this.analyst && !this.reviewStats && this.result) {
+      this.analyst = Review.reviewGame(this.cfg, this.log) as Generator<ReviewRow | null, Summary["seats"], unknown>;
+      analysisQueue.add(this);
+      const id = `${this.startedAt}-${Rules.hashState(this.state)}`;
+      const history = recentReviews();
+      if (!history.some((game) => game.id === id))
+        platform.storeSet("study-games", [{ id, startedAt: this.startedAt, cfg: this.cfg, log: this.log.slice(), def: this.def }, ...history].slice(0, 16));
+    }
+  }
+
+  stepReview(): void {
+    if (!this.analyst || !this.result) return;
+    for (let i = 0; i < 2; i++) {
+      const step = this.analyst.next();
+      if (!step.done) { if (step.value) this.reviewRows.push(step.value); continue; }
+      this.reviewStats = step.value;
+      this.analyst = null;
+      analysisQueue.delete(this);
+      const id = `${this.startedAt}-${Rules.hashState(this.state)}`;
+      const progress = platform.getProgress();
+      if (!progress.reviews[id]) {
+        progress.reviews[id] = { at: this.startedAt, seats: this.reviewStats, points: this.result.points, winner: this.result.winner };
+        platform.saveProgress(progress);
+      }
+      const history = recentReviews();
+      const saved = history.find((game) => game.id === id);
+      if (saved) {
+        saved.blunders = this.reviewRows.filter((row) => row.seat === (this.online?.seat ?? 0) && row.blunder)
+          .map(({ index, turn, loss }) => ({ index, turn, loss }));
+        platform.storeSet("study-games", history);
+      }
+      break;
+    }
   }
 }
 
@@ -266,6 +372,7 @@ function defToConfig(def: Def) {
   return {
     id: def.id, version: def.version || 1, kind: def.kind, ruleset: def.ruleset, players: def.players,
     seed: def.seed >>> 0, options: def.options || {}, goals: def.goals || { win: true },
+    variant: def.variant,
     layout: (def as { layout?: unknown }).layout, scriptedDice: (def as { scriptedDice?: unknown }).scriptedDice,
   };
 }
@@ -368,20 +475,25 @@ export function masteryTitle(): { stars: number; title: string } {
 }
 
 // ------------------------------------------------------------------ app state
-export type Phase = "title" | "journey" | "learn" | "challenges" | "setup" | "game" | "results" | "settings" | "help";
+export type Phase = "title" | "journey" | "learn" | "challenges" | "setup" | "game" | "results" | "settings" | "help" | "review" | "history" | "quizzes" | "quiz" | "online" | "online-wait";
 export const app = {
   phase: "title" as Phase,
   /** Settings and help opened from the pause card go back to it. */
   returnTo: "title" as "title" | "pause",
   paused: false,
+  confirmConcede: false,
   pausedAt: 0,
+  hudBottom: 80,
   session: null as Session | null,
   selection: null as { from: number | "rail"; moves: Move[] } | null,
   /** The keyboard / pad board cursor: points 0–23, 24 the rail, 25 the off tray. */
   cursor: null as number | null,
   settings: platform.DEFAULT_SETTINGS as platform.Settings,
   resultsPending: false,
-  setup: { ruleset: 0, difficulty: 1, players: 0, humans: 0, theme: 0, seed: "" },
+  setup: { ruleset: 0, difficulty: 1, players: 0, humans: 0, theme: 0, seed: "", target: 0, speed: 0 },
+  study: null as Session | null,
+  review: { index: 0, onlyBlunders: false, after: false, back: "results" as "results" | "history", painted: null as State | null, focusIndex: null as number | null },
+  quiz: null as { choice: typeof Tactics.QUIZZES[number]; state: State; answer: number | null } | null,
   lbLine: null as string | null,
 };
 export function reducedMotion(): boolean { return preferences().reducedMotion; }
@@ -394,12 +506,14 @@ let shownToast: ui.Toast | null = null;
 /** One toast at a time, below the HUD (the stack's margin is 16). Its callers announce what needs it. */
 export function toast(text: string, ms = 2600): void {
   shownToast?.dismiss();
-  shownToast = ui.toast!(text, { duration: ms / 1000, style: "toast", dismissible: false, announce: false, position: "top", offset: 48 });
+  shownToast = ui.toast!(text, { duration: ms / 1000, style: "toast", dismissible: false, announce: false,
+    position: "top", offset: app.phase === "game" ? app.hudBottom : 0 });
 }
 function haptic(ms: number): void { if (app.settings.haptics) vibrate(ms); }
 
 export function seatName(seat: number): string {
   const s = app.session;
+  if (s?.online) return seat === s.online.seat ? t("seat.you") : s.online.view.players[seat]?.name || t("seat.seat", { n: seat + 1 });
   if (s?.humanSeats.has(seat) && seat !== 0) return t("seat.traveler", { n: seat + 1 });
   if (seat === 0) return t("seat.you");
   if (seat >= 1 && seat <= 3) return t("seat.rival", { n: seat });
@@ -444,10 +558,10 @@ platform.onSettingsChange(() => {
 onSessionEnded(() => toast(t("starhermit.signedOut")));
 onSuspend(() => {
   // Backgrounding pauses a local game (the runtime stops frames and audio).
-  if (app.phase === "game" && app.session && !app.session.over && !app.paused) pauseGame();
+  if (app.phase === "game" && app.session && !app.session.online && !app.session.over && !app.paused) pauseGame();
   platform.flushSave();
 });
-onResume(() => { render.resetCamera(); });
+onResume(() => { render.resetCamera(); Online.syncTable(); });
 
 // ------------------------------------------------------------------ screens & navigation
 export function go(phase: Phase): void {
@@ -455,6 +569,8 @@ export function go(phase: Phase): void {
   ui.setFocus(null);
 }
 export function showTitle(): void {
+  closeOnline();
+  if (app.session && !app.session.over) { app.session.pause(); app.session.persistSnapshot(); }
   app.paused = false;
   audio.stopMusic();
   audio.stopAmbience();
@@ -464,7 +580,84 @@ export function showTitle(): void {
   go("title");
 }
 
-export function startGame(def: Def, opts: { humanSeats?: number[] } = {}): void {
+function closeOnline(): void {
+  Online.leaveLobby();
+  Online.closeTable();
+  if (app.session?.online) app.session = null;
+}
+
+export function openOnline(): void {
+  if (app.session && !app.session.online && !app.session.over) {
+    app.session.pause();
+    app.session.persistSnapshot();
+  }
+  closeOnline();
+  app.session = null;
+  app.paused = false;
+  app.resultsPending = false;
+  audio.stopMusic();
+  audio.stopAmbience();
+  render.clearSelection();
+  render.setCursor(null);
+  render.setTheme(app.settings.theme);
+  go("online");
+  Online.enterLobby(openOnlineTable);
+}
+
+function openOnlineTable(id: string): void {
+  Online.leaveLobby();
+  go("online-wait");
+  Online.connectTable(id, receiveOnlineView, (terminal) => {
+    if (terminal && app.phase === "online-wait" && !Online.link.view) {
+      openOnline();
+      toast(t("online.connectionFailed"));
+    } else if (terminal && app.session?.online && !app.session.over) {
+      toast(t("online.connectionFailed"));
+    }
+  });
+}
+
+function receiveOnlineView(view: Online.TableView, seat: number): void {
+  if (!view.state || seat < 0) return;
+  const old = app.session?.online;
+  const sameLeg = !!old && old.view.series.game === view.series.game;
+  const advance = !sameLeg || old.view.version < view.version;
+  if (sameLeg && old.view.version > view.version) return;
+  const newDef = (): Def => ({
+    ...Content.makeDef({ ...view.state.cfg, seed: 0, name: t("online.title"), ranked: view.options.rated,
+      goals: { win: false }, mechanics: { hint: false, undo: false } }),
+    theme: app.settings.theme,
+  }) as Def;
+  const s = sameLeg ? app.session! : new Session(newDef(), { humanSeats: [seat], series: view.series });
+  s.online = { view, seat, clockAt: nowMs() - (view.clock ? Math.max(0, view.now - view.clock.at) : 0) };
+  // Platform socket payloads are frozen. Move searches briefly mutate and
+  // restore a working position, so the renderer and rules use our own copy.
+  s.state = Rules.deserialize(Rules.serialize(view.state));
+  s.series = view.series;
+  s.result = view.state.result;
+  if (s.result) {
+    const won = s.result.winner === seat;
+    s.goalReport = { items: [], won, complete: won, allMet: won };
+    if (!s.finished && view.replay) {
+      s.cfg = view.replay.cfg as typeof s.cfg;
+      s.log = view.replay.commands.map(Match.unpackOnlineCommand) as Cmd[];
+      s.startReview();
+    }
+    s.finished = true;
+  }
+  if (!sameLeg) {
+    launchSession(s, "online");
+    return;
+  }
+  if (advance && app.phase === "game") {
+    s.lastEvents = view.events as Ev[];
+    updateAfterStateChange();
+  }
+}
+
+export function startGame(def: Def, opts: { humanSeats?: number[]; series?: Series | null } = {}): void {
+  if (def.table?.speed && def.table.speed !== "open")
+    def = { ...def, options: { ...def.options, clock: true }, mechanics: { ...def.mechanics, undo: false } };
   const s = new Session(def, opts);
   s.start(null);
   launchSession(s, "fresh");
@@ -472,7 +665,7 @@ export function startGame(def: Def, opts: { humanSeats?: number[] } = {}): void 
 export function resumeSnapshot(): void {
   const snap = platform.storeGet<Snapshot | null>("snapshot", null);
   if (!snap?.def || !snap?.cfg || !Array.isArray(snap.log)) { toast(t("toast.noSaved")); return; }
-  const s = new Session(snap.def, { humanSeats: [0], thinkingMs: snap.thinkingMs || 0 });
+  const s = new Session(snap.def, { humanSeats: snap.humanSeats ?? [0], thinkingMs: snap.thinkingMs || 0, series: snap.series, clock: snap.clock, startedAt: snap.startedAt });
   s.start(snap);
   if (s.log.length !== snap.log.length) { toast(t("toast.damaged")); s.log = []; }
   launchSession(s, "resumed");
@@ -509,6 +702,16 @@ export function playNow(): void { startGame(Content.practiceDef("steady", "duel"
 export function doCommand(cmd: Cmd): void {
   const s = app.session;
   if (!s || s.over) return;
+  if (s.online) {
+    const { type, from, to, die } = cmd;
+    if (type === "roll" || type === "move" || type === "pass" || type === "double" || type === "accept" || type === "decline" || type === "concede") {
+      if (Online.sendTable({ type, ...(from != null ? { from } : {}), ...(to != null ? { to } : {}), ...(die != null ? { die } : {}) })) {
+        audio.playEvent("ack");
+        clearSelectionUI();
+      }
+    }
+    return;
+  }
   const r = s.dispatch(cmd);
   if (r.ok) {
     audio.playEvent("ack");
@@ -689,16 +892,18 @@ function cursorPick(i: number): render.Pick {
 }
 /** The mirror button's text for a board spot ("Point 6: 5 of You, distance 18 for you"). */
 export function spotLabel(i: number): string {
-  const st = app.session!.state;
+  const session = app.session!;
+  const st = session.state;
+  const me = session.online?.seat ?? 0;
   if (i < Rules.POINTS) {
     const cell = st.points[i];
     const owner = cell.owner < 0 ? t("mirror.empty")
-      : cell.owner === 0 ? t("mirror.mine", { n: cell.count }) : t("mirror.owner", { n: cell.count, who: seatName(cell.owner) });
-    const d = Rules.distanceOf(st.cfg.ruleset, st.cfg.players, 0, i);
+      : cell.owner === me ? t("mirror.mine", { n: cell.count }) : t("mirror.owner", { n: cell.count, who: seatName(cell.owner) });
+    const d = Rules.distanceOf(st.cfg.ruleset, st.cfg.players, me, i);
     return t("mirror.point", { n: i + 1, owner, d });
   }
-  if (i === Rules.POINTS) return t("mirror.rail", { mine: st.rail[0], rival: st.rail.slice(1).reduce((a: number, n: number) => a + n, 0) });
-  return t("mirror.off", { n: st.off[0] });
+  if (i === Rules.POINTS) return t("mirror.rail", { mine: st.rail[me], rival: st.rail.reduce((a: number, n: number, seat: number) => a + (seat === me ? 0 : n), 0) });
+  return t("mirror.off", { n: st.off[me] });
 }
 function moveCursor(dir: number): void {
   const s = app.session;
@@ -715,7 +920,7 @@ function showCursor(): void {
   const i = app.cursor;
   if (i < Rules.POINTS) { const p = render.pointPos(i); render.setCursor({ x: p.x, z: p.z }); }
   else if (i === Rules.POINTS) render.setCursor({ x: 0, z: 0 });
-  else { const o = render.offPos(s.state.cfg.players, 0, 0); render.setCursor({ x: o.x, z: o.z }); }
+  else { const o = render.offPos(s.state.cfg.players, s.online?.seat ?? 0, 0); render.setCursor({ x: o.x, z: o.z }); }
 }
 
 // ------------------------------------------------------------------ pause, leave, restart
@@ -724,9 +929,10 @@ export function pauseGame(): void {
   if (!s || s.over || app.phase !== "game" || app.paused) return;
   s.pause();
   app.paused = true;
+  app.confirmConcede = false;
   app.pausedAt = frame().frame;
   audio.stopAmbience();
-  announce(t("an.paused"));
+  announce(t(s.online ? (s.online.view.clock || s.online.view.deadline ? "online.clockRunning" : "btn.menu") : "an.paused"));
 }
 export function resumeGame(): void {
   const s = app.session;
@@ -739,15 +945,16 @@ export function resumeGame(): void {
 }
 export function restartTable(): void {
   const s = app.session;
-  if (!s) return;
+  if (!s || s.online) return;
   s.pause();
   s.clearPersisted();
   platform.funnel("retry", s.def.kind);
-  startGame(s.def, { humanSeats: [...s.humanSeats] });
+  startGame(s.def, { humanSeats: [...s.humanSeats], series: s.series });
   toast(t("toast.restarted"));
 }
 export function leaveTable(): void {
   const s = app.session;
+  if (s?.online) { openOnline(); return; }
   if (s && !s.over) { s.pause(); s.persistSnapshot(); }
   platform.funnel("quit", s?.def.kind || "");
   app.session = null;
@@ -772,7 +979,8 @@ export function finishLesson(): void {
 export function openFromPause(phase: "settings" | "help"): void { app.returnTo = "pause"; go(phase); }
 export function openFromTitle(phase: "settings" | "help"): void { app.returnTo = "title"; go(phase); }
 export function closeSubscreen(): void {
-  if (app.returnTo === "pause" && app.session && !app.session.over) { go("game"); app.paused = true; app.pausedAt = frame().frame; }
+  if (app.returnTo === "pause" && app.session?.online && app.session.over) showResults();
+  else if (app.returnTo === "pause" && app.session && !app.session.over) { go("game"); app.paused = true; app.pausedAt = frame().frame; }
   else showTitle();
 }
 
@@ -788,19 +996,87 @@ export function showResults(): void {
   if (stars > 0) setTimeout(() => audio.playEvent("stars"), reducedMotion() ? 300 : 900);
   // Signed-in solo games (not lessons) post seat 0's match points (0 for a
   // loss) to the high-score board once; the results line shows the rank.
-  if (platform.signedIn() && s.def.kind !== "learn" && s.humanSeats.size === 1 && !s.lbPost) {
+  if (!s.online && platform.signedIn() && s.def.kind !== "learn" && s.humanSeats.size === 1 && !s.lbPost) {
     s.lbPost = platform.submitScore(s.result.winner === 0 ? s.result.points : 0);
     s.lbPost.then((r) => { s.lbResult = r; }, () => { s.lbResult = { posted: false, rank: null }; });
   }
 }
 export function retry(): void {
   const s = app.session;
-  if (!s) return;
+  if (!s || s.online) return;
   platform.funnel("retry", s.def.kind);
   const def = s.def;
-  const fresh = def.kind === "practice" ? (Content.practiceDef as (d: string, r: string, s: number | null, p: number) => Def)(def.ai?.difficulty || "steady", def.ruleset, null, def.players) : def;
-  if (fresh.kind === "practice") fresh.theme = def.theme;
+  const fresh = def.kind === "practice" ? Content.practiceDef(def.ai?.difficulty || "steady", def.ruleset, null, def.players, def.variant ?? null) as Def : def;
+  if (fresh.kind === "practice") { fresh.theme = def.theme; fresh.table = def.table; fresh.hotseat = def.hotseat; }
   startGame(fresh, { humanSeats: [...s.humanSeats] });
+}
+export function continueMatch(): void {
+  const s = app.session;
+  if (!s?.series) return;
+  if (s.online) { Online.sendTable({ type: "ready" }); return; }
+  const series = Match.nextGame(s.series);
+  if (!series) return;
+  const def = s.def;
+  const fresh = Content.practiceDef(def.ai?.difficulty || "steady", def.ruleset, null, def.players, def.variant ?? null) as Def;
+  fresh.theme = def.theme;
+  fresh.table = def.table;
+  fresh.hotseat = def.hotseat;
+  fresh.options = { ...fresh.options, openingSeat: s.series.lastWinner, ...(series.cube && fresh.options?.cube ? { startingCube: series.cube } : {}) };
+  startGame(fresh, { humanSeats: [...s.humanSeats], series });
+}
+
+export function concedeOnline(): void {
+  if (app.session?.online && Online.sendTable({ type: "concede" })) resumeGame();
+}
+
+export function recentReviews(): Archive[] {
+  return platform.storeGet<Archive[]>("study-games", []);
+}
+export function openReview(archive?: Archive, focusIndex: number | null = null): void {
+  app.study = app.session;
+  if (archive) {
+    const s = new Session(archive.def, { startedAt: archive.startedAt });
+    const r = Rules.replay(archive.cfg, archive.log);
+    s.start({ version: 1, cfg: archive.cfg, log: archive.log, hash: r.finalHash, defId: s.def.id, defKind: s.def.kind, def: s.def, thinkingMs: 0, savedAt: "" });
+    app.study = s;
+    render.setTheme(s.def.theme || app.settings.theme);
+  }
+  if (!app.study?.result) return;
+  shownToast?.dismiss();
+  shownToast = null;
+  app.review = { index: 0, onlyBlunders: focusIndex !== null, after: false, back: archive ? "history" : "results", painted: null, focusIndex };
+  app.study.startReview();
+  go("review");
+}
+export function closeReview(): void {
+  const back = app.review.back;
+  app.study = null;
+  render.clearSelection();
+  if (back === "results" && app.session) render.sync(app.session.state, []);
+  go(back);
+}
+export function openQuiz(choice: typeof Tactics.QUIZZES[number]): void {
+  shownToast?.dismiss();
+  shownToast = null;
+  const state = Tactics.quizPosition(choice);
+  app.quiz = { choice, state, answer: null };
+  render.setTheme(app.settings.theme);
+  render.clearSelection();
+  render.sync(state, []);
+  render.settle();
+  go("quiz");
+}
+export function answerQuiz(answer: number): void {
+  const quiz = app.quiz;
+  if (!quiz || !quiz.choice.choices[answer]) return;
+  quiz.answer = answer;
+  if (!quiz.choice.answers.includes(answer)) return;
+  const progress = platform.getProgress();
+  progress.quizzes[quiz.choice.id] = true;
+  platform.saveProgress(progress);
+  const cmd = quiz.choice.choices[answer]!;
+  const next = Rules.applyCommand(quiz.state, { ...cmd, player: 0 });
+  if (next.ok) { render.sync(next.state, next.events); render.settle(); }
 }
 export function nextContent(): Def | null {
   const def = app.session?.def;
@@ -923,6 +1199,9 @@ onTouch((e) => {
 
 // ------------------------------------------------------------------ frame
 onUpdate((dt) => {
+  if (app.phase === "game" && !app.paused) app.session?.checkClock();
+  if (app.phase === "review") app.study?.stepReview();
+  else if (app.phase !== "game" || frame().frame % 6 === 0) analysisQueue.values().next().value?.stepReview();
   applyLook();
   audio.poll();
   render.update(dt);

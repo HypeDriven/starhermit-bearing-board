@@ -55,5 +55,6 @@ test('browser-build settings keys migrate where the game keeps the option', () =
     assert.equal(migrateLegacySetting(gone, true), null, gone);
   assert.equal(migrateLegacySetting('theme', 'neon'), null);
   assert.equal(cleanSetting('haptics', 'yes'), undefined);
-  assert.deepEqual(Object.keys(DEFAULT_SETTINGS), ['theme', 'leftHanded', 'haptics', 'toggleSelect', 'timingAssist', 'profileName']);
+  assert.equal(cleanSetting('showPips', false), false);
+  assert.deepEqual(Object.keys(DEFAULT_SETTINGS), ['theme', 'leftHanded', 'haptics', 'toggleSelect', 'showPips', 'timingAssist', 'profileName']);
 });

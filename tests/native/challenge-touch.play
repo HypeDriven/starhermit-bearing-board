@@ -1,0 +1,18 @@
+# Signed-out Photo Finish. Touch the third point, then the bear-off tray.
+# viewport 960x540
+until 300 Play now
+touch =Challenges
+until 120 Photo Finish
+touch =Photo Finish
+until 600 You to roll
+frames 70
+expect borne off 3/15
+touch =Roll
+until 120 You to move
+frames 10
+save photo-touch-rolled
+touch 60.5% 58%
+save photo-touch-selected
+touch 72% 60%
+until 120 borne off 4/15
+save photo-touch-borne-off
