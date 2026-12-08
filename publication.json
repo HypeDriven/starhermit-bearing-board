@@ -12,7 +12,7 @@
     "metadataSource": "starhermit.txt",
     "createdAt": "2026-09-01T07:00:58.115605+00:00",
     "coverArtSource": "manifest",
-    "coverArtUpdatedAt": "2026-12-07T15:47:12.518574+00:00",
+    "coverArtUpdatedAt": "2026-12-08T13:48:51.685316+00:00",
     "submittedByUserId": "2712e04e-461b-4d23-81ae-e40b429128a8",
     "submittedByUsername": "starhermit",
     "hosting": {
@@ -22,9 +22,9 @@
       "pinnedCommitSha": null,
       "deployedCommitSha": null,
       "deployError": null,
-      "deployedAt": "2026-12-07T15:47:12.49751+00:00",
+      "deployedAt": "2026-12-08T13:48:51.644956+00:00",
       "externalLaunchUrl": null,
-      "engineVersion": "1.58.0",
+      "engineVersion": "1.59.0",
       "deployWarning": null
     },
     "description": "Roll dice, capture rival markers, and race to bear all your pieces off a classic backgammon-style board.",
@@ -36,19 +36,19 @@
     "links": [],
     "isDisabled": false
   },
-  "publishedAt": "2026-12-07T15:47:12.745Z",
-  "sourceCommit": "bca33ad41aef8a00eab08ac5e8eb4cb8e4057596",
-  "bytesReceived": 3861285,
-  "archiveSha256": "627e4833da3deab88d4e51c7cf39e27aa644fa134a468fccd831bdf787f75838",
+  "publishedAt": "2026-12-08T13:48:51.801Z",
+  "sourceCommit": "5a0519e3420a7954d65f743529e04bcb6c15f37d",
+  "bytesReceived": 3860060,
+  "archiveSha256": "b6e745de239ec5ff14e53fed9fcdf5e203d01622704d6fdec28326542bacbce5",
   "indexSha256": "7f8a271d1bb967671da4c9ffb5976787b0b3a9b75d8200c12dee7cbd1550c6a6",
   "result": {
     "clientPublished": true,
     "serverImageLoaded": false,
     "imageDigest": null,
-    "bytesReceived": 3861285,
+    "bytesReceived": 3860060,
     "mode": "replace",
     "filesRemoved": 0,
-    "engineVersion": "1.58.0",
+    "engineVersion": "1.59.0",
     "deployWarning": null
   },
   "liveVerification": {
