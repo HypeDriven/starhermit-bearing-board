@@ -13,3 +13,4 @@ frames 10
 touch =point 3
 touch =bear off
 until 120 borne off 4/15
+frames 120
